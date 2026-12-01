@@ -589,3 +589,110 @@ const PORT = process.env.PORT || 5000;
 app.listen(PORT, () => {
     console.log(`Sunucu http://localhost:${PORT} adresinde çalışıyor...`);
 });
+// ================= FAVORİ OTOPARKLAR =================
+
+app.get('/api/favoriler', tokenDogrula, async (req, res) => {
+    try {
+        const { rows } = await pool.query(`
+            SELECT f.id AS favori_id, f.eklenme_tarihi, o.id AS otopark_id, o.ispark_id, o.otopark_adi, o.ilce, o.kapasite, o.bos_kapasite
+            FROM favori_otoparklar f
+            JOIN otoparklar o ON o.id = f.otopark_id
+            WHERE f.kullanici_id = $1
+            ORDER BY f.eklenme_tarihi DESC;
+        `, [req.kullanici.id]);
+        res.json(rows);
+    } catch (err) {
+        res.status(500).json({ hata: err.message });
+    }
+});
+
+app.post('/api/favoriler', tokenDogrula, async (req, res) => {
+    try {
+        const { otopark_id } = req.body;
+        if (!otopark_id) return res.status(400).json({ hata: 'otopark_id zorunludur.' });
+
+        const { rows } = await pool.query(
+            `INSERT INTO favori_otoparklar (kullanici_id, otopark_id)
+             VALUES ($1, $2)
+             ON CONFLICT (kullanici_id, otopark_id) DO NOTHING
+             RETURNING *;`,
+            [req.kullanici.id, otopark_id]
+        );
+        res.status(201).json({ mesaj: 'Otopark favorilere eklendi.', favori: rows[0] || null });
+    } catch (err) {
+        res.status(500).json({ hata: err.message });
+    }
+});
+
+app.delete('/api/favoriler/:otopark_id', tokenDogrula, async (req, res) => {
+    try {
+        const { rowCount } = await pool.query(
+            'DELETE FROM favori_otoparklar WHERE kullanici_id = $1 AND otopark_id = $2',
+            [req.kullanici.id, req.params.otopark_id]
+        );
+        if (rowCount === 0) return res.status(404).json({ hata: 'Favori kaydı bulunamadı.' });
+        res.json({ mesaj: 'Otopark favorilerden çıkarıldı.' });
+    } catch (err) {
+        res.status(500).json({ hata: err.message });
+    }
+});
+
+// ================= KONUMA GÖRE EN YAKIN İSPARK =================
+
+app.get('/api/otoparklar/yakin', async (req, res) => {
+    try {
+        const { lat, lng, mesafe = 5000 } = req.query;
+        if (!lat || !lng) return res.status(400).json({ hata: 'Lütfen lat ve lng gönderin.' });
+
+        const { rows } = await pool.query(`
+            SELECT id, ispark_id, otopark_adi, ilce, kapasite, bos_kapasite,
+                   ST_Y(konum::geometry) AS enlem,
+                   ST_X(konum::geometry) AS boylam,
+                   ROUND(ST_Distance(konum::geography, ST_SetSRID(ST_MakePoint($1, $2), 4326)::geography)) AS mesafe_metre
+            FROM otoparklar
+            WHERE ST_DWithin(konum::geography, ST_SetSRID(ST_MakePoint($1, $2), 4326)::geography, $3)
+            ORDER BY mesafe_metre ASC
+            LIMIT 20;
+        `, [parseFloat(lng), parseFloat(lat), parseInt(mesafe)]);
+
+        res.json(rows);
+    } catch (err) {
+        res.status(500).json({ hata: 'Yakındaki otoparklar alınamadı.', detay: err.message });
+    }
+});
+
+// ================= ÇOKLU ROZET SİSTEMİ =================
+
+app.get('/api/hesap/rozetlerim', tokenDogrula, async (req, res) => {
+    try {
+        const kullaniciId = req.kullanici.id;
+        const puanSonuc = await pool.query('SELECT COALESCE(toplam_puan, 0) AS toplam_puan FROM kullanicilar WHERE id = $1', [kullaniciId]);
+        const toplam = puanSonuc.rows[0]?.toplam_puan || 0;
+
+        const hakEdilenler = ['Yeni Sürücü'];
+        if (toplam >= 50) hakEdilenler.push('Aktif Kaşif');
+        if (toplam >= 200) hakEdilenler.push('Mahalle Rehberi');
+        if (toplam >= 500) hakEdilenler.push('Park Ustası');
+
+        for (const rozetAdi of hakEdilenler) {
+            const varMi = await pool.query(
+                'SELECT id FROM kullanici_rozetleri WHERE kullanici_id = $1 AND rozet_adi = $2',
+                [kullaniciId, rozetAdi]
+            );
+            if (varMi.rows.length === 0) {
+                await pool.query(
+                    'INSERT INTO kullanici_rozetleri (kullanici_id, rozet_adi) VALUES ($1, $2)',
+                    [kullaniciId, rozetAdi]
+                );
+            }
+        }
+
+        const { rows } = await pool.query(
+            'SELECT id, rozet_adi, kazanilma_tarihi FROM kullanici_rozetleri WHERE kullanici_id = $1 ORDER BY kazanilma_tarihi ASC',
+            [kullaniciId]
+        );
+        res.json({ toplam_puan: toplam, rozetler: rows });
+    } catch (err) {
+        res.status(500).json({ hata: err.message });
+    }
+});
