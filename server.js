@@ -626,23 +626,21 @@ app.post('/api/auth/sifre-sifirla', hassasIslemLimit, async (req, res) => {
 
 app.put('/api/hesap/profil', tokenDogrula, async (req, res) => {
     try {
-        const { ad_soyad, telefon, profil_fotografi_url, ehliyet_dogrulandi, kvkk_surum } = req.body;
+        const { ad_soyad, telefon, profil_fotografi_url, kvkk_surum } = req.body;
         const sonuc = await pool.query(
             `UPDATE kullanicilar 
              SET ad_soyad = COALESCE($1, ad_soyad),
                  telefon = COALESCE($2, telefon),
                  telefon_dogrulandi = CASE WHEN $2 IS NOT NULL AND $2 <> COALESCE(telefon, '') THEN FALSE ELSE telefon_dogrulandi END,
                  profil_fotografi_url = COALESCE($3, profil_fotografi_url),
-                 ehliyet_dogrulandi = COALESCE($4, ehliyet_dogrulandi),
-                 kvkk_surum = COALESCE($5, kvkk_surum),
-                 kvkk_onay_tarihi = CASE WHEN $5 IS NOT NULL THEN CURRENT_TIMESTAMP ELSE kvkk_onay_tarihi END
-             WHERE id = $6
+                 kvkk_surum = COALESCE($4, kvkk_surum),
+                 kvkk_onay_tarihi = CASE WHEN $4 IS NOT NULL THEN CURRENT_TIMESTAMP ELSE kvkk_onay_tarihi END
+             WHERE id = $5
              RETURNING id, ad_soyad, email, telefon, telefon_dogrulandi, profil_fotografi_url, ehliyet_dogrulandi, kvkk_onay_tarihi, kvkk_surum`,
             [
                 ad_soyad ? ad_soyad.trim() : null,
                 telefon || null,
                 profil_fotografi_url || null,
-                typeof ehliyet_dogrulandi === 'boolean' ? ehliyet_dogrulandi : null,
                 kvkk_surum || null,
                 req.kullanici.id
             ]
@@ -1038,7 +1036,6 @@ app.post('/api/park/ekle', tokenDogrula, upload.single('fotograf'), async (req, 
         const yeniPark = sonuc.rows[0];
         await otomatikPuanVeRozetEkle(kullaniciId, 15, 'Yeni boş park bildirimi');
 
-        // Kullanıcıyı bekletmeden arka planda Ela'nın AI servisine gönder
         arkaPlanParkAnaliziYap(yeniPark.id, kullaniciId, yeniPark.fotograf_url, hazirBuffer, hazirMime);
 
         return res.status(201).json({
