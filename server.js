@@ -183,7 +183,7 @@ function tokenDogrula(req, res, next) {
 
 // ================= ELA AI MİKROSERVİS YARDIMCILARI =================
 
-async function aiDosyaGonder(endpoint, buffer, dosyaAdi = 'image.jpg', mimeType = 'image/jpeg') {
+async function aiDosyaGonder(endpoint, buffer, dosyaAdi = 'image.jpg', mimeType = 'image/jpeg', ekAlanlar = {}) {
     const controller = new AbortController();
     const zamanlayici = setTimeout(() => controller.abort(), AI_TIMEOUT_MS);
 
@@ -191,6 +191,12 @@ async function aiDosyaGonder(endpoint, buffer, dosyaAdi = 'image.jpg', mimeType 
         const formData = new FormData();
         const blob = new Blob([buffer], { type: mimeType });
         formData.append('file', blob, dosyaAdi);
+
+        for (const [anahtar, deger] of Object.entries(ekAlanlar)) {
+            if (deger !== undefined && deger !== null) {
+                formData.append(anahtar, String(deger));
+            }
+        }
 
         const yanit = await fetch(`${AI_BASE_URL}${endpoint}`, {
             method: 'POST',
@@ -257,85 +263,6 @@ async function kullaniciItibariGuncelle(kullaniciId) {
     } catch (err) {
         hataKaydet('AI_KULLANICI_ITIBAR', err, { kullaniciId });
         return null;
-    }
-}
-
-async function arkaPlanParkAnaliziYap(parkId, kullaniciId, fotografUrl, hazirBuffer = null, hazirMime = 'image/jpeg', bildirilenDurum = 'bos') {
-    try {
-        let resimBuffer = hazirBuffer;
-        let resimMime = hazirMime;
-
-        if (!resimBuffer && fotografUrl && !fotografUrl.includes('ornek.com')) {
-            const indirme = await axios.get(fotografUrl, {
-                responseType: 'arraybuffer',
-                timeout: 15000
-            });
-            resimBuffer = Buffer.from(indirme.data);
-            resimMime = indirme.headers['content-type'] || 'image/jpeg';
-        }
-
-        if (!resimBuffer) return;
-
-        const aiSonuc = await aiDosyaGonder('/analyze-image', resimBuffer, `park_${parkId}.jpg`, resimMime);
-        console.log(`Park #${parkId} AI Analiz Yanıtı:`, JSON.stringify(aiSonuc));
-
-        const yasakliMi = Boolean(
-            aiSonuc?.is_prohibited ||
-            aiSonuc?.prohibited_sign_detected ||
-            aiSonuc?.no_parking_sign
-        );
-
-        const alakasizMi =
-            aiSonuc?.is_valid === false ||
-            aiSonuc?.valid === false ||
-            aiSonuc?.is_parking_spot === false ||
-            aiSonuc?.is_relevant === false ||
-            Boolean(aiSonuc?.error);
-
-        let aiTespitDurum = bildirilenDurum;
-        if (typeof aiSonuc?.is_empty === 'boolean') {
-            aiTespitDurum = aiSonuc.is_empty ? 'bos' : 'dolu';
-        } else if (typeof aiSonuc?.has_empty_spot === 'boolean') {
-            aiTespitDurum = aiSonuc.has_empty_spot ? 'bos' : 'dolu';
-        } else if (typeof aiSonuc?.status === 'string' && ['bos', 'dolu', 'empty', 'occupied'].includes(aiSonuc.status.toLowerCase())) {
-            const s = aiSonuc.status.toLowerCase();
-            aiTespitDurum = (s === 'bos' || s === 'empty') ? 'bos' : 'dolu';
-        }
-
-        const durumUyumluMu = bildirilenDurum === aiTespitDurum;
-        const aiOnayli = !yasakliMi && !alakasizMi && durumUyumluMu;
-
-        const hamGuven = aiSonuc?.confidence ?? aiSonuc?.spot_confidence ?? aiSonuc?.score;
-        let guvenSkoru = aiOnayli ? 85 : (yasakliMi || alakasizMi ? 15 : 35);
-        if (typeof hamGuven === 'number') {
-            guvenSkoru = hamGuven <= 1 ? Math.round(hamGuven * 100) : Math.round(hamGuven);
-            guvenSkoru = Math.max(0, Math.min(100, guvenSkoru));
-        }
-
-        const aracTurleri = Array.isArray(aiSonuc?.allowed_vehicles)
-            ? aiSonuc.allowed_vehicles
-            : (Array.isArray(aiSonuc?.vehicle_types) ? aiSonuc.vehicle_types : null);
-
-        const yeniDurum = (yasakliMi || alakasizMi) ? 'reddedildi' : bildirilenDurum;
-
-        await pool.query(
-            `UPDATE park_noktalari
-             SET ai_onayli_mi = $1,
-                 guncel_guven_skoru = $2,
-                 allowed_vehicles = COALESCE($3, allowed_vehicles),
-                 durum = $4,
-                 guncellenme_tarihi = CURRENT_TIMESTAMP
-             WHERE id = $5`,
-            [aiOnayli, guvenSkoru, aracTurleri, yeniDurum, parkId]
-        );
-
-        if (aiOnayli) {
-            await otomatikPuanVeRozetEkle(kullaniciId, 10, 'AI doğrulamalı park bildirimi bonusu', `PARK_AI_${parkId}`);
-        }
-
-        await kullaniciItibariGuncelle(kullaniciId);
-    } catch (err) {
-        hataKaydet('AI_ARKA_PLAN_PARK_ANALIZI', err, { parkId, kullaniciId });
     }
 }
 
@@ -798,23 +725,24 @@ app.post(
             geciciDosyaSil(onDosya?.path);
             geciciDosyaSil(arkaDosya?.path);
 
+            const onStatus = String(onSonuc?.status || '').toUpperCase();
+            const arkaStatus = String(arkaSonuc?.status || '').toUpperCase();
+
             const onReddedildi =
+                onStatus === 'REJECTED' ||
                 onSonuc?.is_valid === false ||
                 onSonuc?.valid === false ||
                 onSonuc?.is_driver_license === false ||
                 onSonuc?.approved === false ||
-                onSonuc?.status === 'rejected' ||
-                onSonuc?.status === 'invalid' ||
                 Boolean(onSonuc?.error) ||
                 (typeof onSonuc?.confidence === 'number' && onSonuc.confidence < 0.5);
 
             const arkaReddedildi = arkaSonuc && (
+                arkaStatus === 'REJECTED' ||
                 arkaSonuc?.is_valid === false ||
                 arkaSonuc?.valid === false ||
                 arkaSonuc?.is_driver_license === false ||
                 arkaSonuc?.approved === false ||
-                arkaSonuc?.status === 'rejected' ||
-                arkaSonuc?.status === 'invalid' ||
                 Boolean(arkaSonuc?.error) ||
                 (typeof arkaSonuc?.confidence === 'number' && arkaSonuc.confidence < 0.5)
             );
@@ -1103,7 +1031,12 @@ app.post('/api/park/ekle', tokenDogrula, upload.single('fotograf'), async (req, 
             return res.status(400).json({ hata: 'Geçerli enlem ve boylam bilgisi zorunludur.' });
         }
 
-        const bildirilenDurum = durum === 'dolu' ? 'dolu' : 'bos';
+        if (!req.file && !fotograf_url) {
+            return res.status(400).json({ hata: 'Park alanı fotoğrafı zorunludur.' });
+        }
+
+        const bildirilenDurum = (durum === 'dolu' || durum === 'occupied') ? 'dolu' : 'bos';
+        const beklenenAiDurumu = bildirilenDurum === 'dolu' ? 'occupied' : 'empty';
 
         const tekrarKontrol = await pool.query(
             `SELECT id FROM park_noktalari 
@@ -1118,12 +1051,92 @@ app.post('/api/park/ekle', tokenDogrula, upload.single('fotograf'), async (req, 
             return res.status(409).json({ hata: 'Bu konumda son 10 dakika içinde zaten bildirim yapılmış.' });
         }
 
-        let hazirBuffer = null;
-        let hazirMime = 'image/jpeg';
+        let aiOnayli = false;
+        let guvenSkoru = 50;
+        let aiAracTurleri = null;
+        let aiYanit = null;
 
         if (req.file) {
-            hazirBuffer = fs.readFileSync(req.file.path);
-            hazirMime = req.file.mimetype;
+            const hazirBuffer = fs.readFileSync(req.file.path);
+            const hazirMime = req.file.mimetype;
+
+            try {
+                aiYanit = await aiDosyaGonder(
+                    '/analyze-image',
+                    hazirBuffer,
+                    req.file.originalname || 'park.jpg',
+                    hazirMime,
+                    { expected_status: beklenenAiDurumu }
+                );
+            } catch (aiErr) {
+                geciciDosyaSil(req.file.path);
+                hataKaydet('AI_PARK_ANALIZ_BAGLANTI', aiErr, { kullaniciId });
+                return res.status(502).json({
+                    hata: 'Yapay zekâ görüntü analiz servisine şu an ulaşılamıyor, bildirim kaydedilmedi.',
+                    detay: aiErr.message
+                });
+            }
+
+            console.log('Yeni Park AI Analiz Yanıtı:', JSON.stringify(aiYanit));
+
+            const aiStatus = String(aiYanit?.status || aiYanit?.decision || '').toUpperCase();
+            const reddedildiMi =
+                aiStatus === 'REJECTED' ||
+                Boolean(aiYanit?.is_prohibited) ||
+                Boolean(aiYanit?.prohibited_sign_detected) ||
+                Boolean(aiYanit?.no_parking_sign) ||
+                aiYanit?.is_valid === false ||
+                aiYanit?.valid === false ||
+                aiYanit?.is_parking_spot === false ||
+                aiYanit?.is_relevant === false ||
+                aiYanit?.approved === false ||
+                Boolean(aiYanit?.error);
+
+            if (reddedildiMi) {
+                geciciDosyaSil(req.file.path);
+                return res.status(400).json({
+                    hata: aiYanit?.reason || aiYanit?.message || 'Görsel yapay zekâ tarafından reddedildi (alakasız fotoğraf veya park yasağı). Bildirim kaydedilmedi ve XP verilmedi.',
+                    ai_durum: aiStatus || 'REJECTED',
+                    ai_yanit: aiYanit
+                });
+            }
+
+            let aiBosMu = null;
+            if (typeof aiYanit?.is_empty_spot === 'boolean') {
+                aiBosMu = aiYanit.is_empty_spot;
+            } else if (typeof aiYanit?.is_empty === 'boolean') {
+                aiBosMu = aiYanit.is_empty;
+            } else if (typeof aiYanit?.has_empty_spot === 'boolean') {
+                aiBosMu = aiYanit.has_empty_spot;
+            }
+
+            if (aiBosMu !== null) {
+                const aiTespitDurumu = aiBosMu ? 'bos' : 'dolu';
+                if (aiTespitDurumu !== bildirilenDurum) {
+                    geciciDosyaSil(req.file.path);
+                    return res.status(400).json({
+                        hata: `Seçtiğiniz durum (${bildirilenDurum}) ile yapay zekâ tespiti (${aiTespitDurumu}) uyuşmuyor. Bildirim kaydedilmedi ve XP verilmedi.`,
+                        secilen_durum: bildirilenDurum,
+                        ai_tespit_durumu: aiTespitDurumu,
+                        ai_yanit: aiYanit
+                    });
+                }
+            }
+
+            aiOnayli = true;
+            const hamGuven = aiYanit?.confidence ?? aiYanit?.spot_confidence ?? aiYanit?.score;
+            if (typeof hamGuven === 'number') {
+                guvenSkoru = hamGuven <= 1 ? Math.round(hamGuven * 100) : Math.round(hamGuven);
+                guvenSkoru = Math.max(0, Math.min(100, guvenSkoru));
+            } else {
+                guvenSkoru = 85;
+            }
+
+            if (Array.isArray(aiYanit?.allowed_vehicles)) {
+                aiAracTurleri = aiYanit.allowed_vehicles;
+            } else if (Array.isArray(aiYanit?.vehicle_types)) {
+                aiAracTurleri = aiYanit.vehicle_types;
+            }
 
             const yukleme = await cloudinary.uploader.upload(req.file.path, {
                 folder: 'akilli_park_fotograflar',
@@ -1133,7 +1146,7 @@ app.post('/api/park/ekle', tokenDogrula, upload.single('fotograf'), async (req, 
             geciciDosyaSil(req.file.path);
         }
 
-        let aracTurleri = ['car'];
+        let aracTurleri = aiAracTurleri || ['car'];
         if (Array.isArray(allowed_vehicles)) {
             aracTurleri = allowed_vehicles;
         } else if (typeof allowed_vehicles === 'string' && allowed_vehicles.trim()) {
@@ -1145,27 +1158,34 @@ app.post('/api/park/ekle', tokenDogrula, upload.single('fotograf'), async (req, 
         }
 
         const sorgu = `
-            INSERT INTO park_noktalari (bildiren_kullanici_id, fotograf_url, konum, enlem, boylam, allowed_vehicles, ai_onayli_mi, durum)
-            VALUES ($1, $2, ST_SetSRID(ST_MakePoint($3, $4), 4326)::geography, $4, $3, $5, FALSE, $6)
+            INSERT INTO park_noktalari (bildiren_kullanici_id, fotograf_url, konum, enlem, boylam, allowed_vehicles, guncel_guven_skoru, ai_onayli_mi, durum)
+            VALUES ($1, $2, ST_SetSRID(ST_MakePoint($3, $4), 4326)::geography, $4, $3, $5, $6, $7, $8)
             RETURNING id, bildiren_kullanici_id, fotograf_url, enlem, boylam, allowed_vehicles, guncel_guven_skoru, durum, ai_onayli_mi, olusturulma_tarihi;
         `;
         const sonuc = await pool.query(sorgu, [
             kullaniciId,
-            fotograf_url || 'https://ornek.com/default_park.jpg',
+            fotograf_url,
             parsedBoylam,
             parsedEnlem,
             aracTurleri,
+            guvenSkoru,
+            aiOnayli,
             bildirilenDurum
         ]);
 
         const yeniPark = sonuc.rows[0];
         await otomatikPuanVeRozetEkle(kullaniciId, 15, 'Yeni park bildirimi', `PARK_EKLE_${yeniPark.id}`);
-
-        arkaPlanParkAnaliziYap(yeniPark.id, kullaniciId, yeniPark.fotograf_url, hazirBuffer, hazirMime, bildirilenDurum);
+        if (aiOnayli) {
+            await otomatikPuanVeRozetEkle(kullaniciId, 10, 'AI doğrulamalı park bildirimi bonusu', `PARK_AI_${yeniPark.id}`);
+        }
+        await kullaniciItibariGuncelle(kullaniciId);
 
         return res.status(201).json({
-            mesaj: 'Park noktası eklendi ve +15 XP kazandınız! Yapay zekâ doğrulaması arka planda başlatıldı.',
-            park_noktasi: yeniPark
+            mesaj: aiOnayli
+                ? 'Park noktası AI tarafından doğrulandı, kaydedildi ve +25 XP kazandınız!'
+                : 'Park noktası eklendi ve +15 XP kazandınız!',
+            park_noktasi: yeniPark,
+            ai_yanit: aiYanit
         });
     } catch (err) {
         geciciDosyaSil(req.file?.path);
