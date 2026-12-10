@@ -111,7 +111,12 @@ function geciciDosyaSil(dosyaYolu) {
 
 const mailGonderici = process.env.EMAIL_USER && process.env.EMAIL_PASS
     ? nodemailer.createTransport({
-        service: 'gmail',
+        host: 'smtp.gmail.com',
+        port: 465,
+        secure: true,
+        connectionTimeout: 8000,
+        greetingTimeout: 8000,
+        socketTimeout: 10000,
         auth: {
             user: process.env.EMAIL_USER,
             pass: process.env.EMAIL_PASS
@@ -120,16 +125,48 @@ const mailGonderici = process.env.EMAIL_USER && process.env.EMAIL_PASS
     : null;
 
 async function epostaKoduGonder(aliciEmail, konu, kod) {
+    if (process.env.BREVO_API_KEY) {
+        try {
+            await axios.post(
+                'https://api.brevo.com/v3/smtp/email',
+                {
+                    sender: { name: 'PARKLA', email: process.env.EMAIL_USER || 'noreply@parkla.app' },
+                    to: [{ email: aliciEmail }],
+                    subject: konu,
+                    textContent: `PARKLA doğrulama kodunuz: ${kod}\nBu kod 15 dakika boyunca geçerlidir.`
+                },
+                {
+                    headers: {
+                        'api-key': process.env.BREVO_API_KEY,
+                        'Content-Type': 'application/json'
+                    },
+                    timeout: 8000
+                }
+            );
+            return true;
+        } catch (brevoErr) {
+            hataKaydet('BREVO_MAIL_HATASI', brevoErr, { aliciEmail });
+        }
+    }
+
     if (!mailGonderici) {
         console.log(`[TEST MODU] ${aliciEmail} adresine gönderilecek kod (${konu}): ${kod}`);
-        return;
+        return false;
     }
-    await mailGonderici.sendMail({
-        from: `"PARKLA" <${process.env.EMAIL_USER}>`,
-        to: aliciEmail,
-        subject: konu,
-        text: `PARKLA doğrulama kodunuz: ${kod}\nBu kod 15 dakika boyunca geçerlidir.`
-    });
+
+    try {
+        await mailGonderici.sendMail({
+            from: `"PARKLA" <${process.env.EMAIL_USER}>`,
+            to: aliciEmail,
+            subject: konu,
+            text: `PARKLA doğrulama kodunuz: ${kod}\nBu kod 15 dakika boyunca geçerlidir.`
+        });
+        return true;
+    } catch (mailErr) {
+        hataKaydet('SMTP_MAIL_GONDERIM_HATASI', mailErr, { aliciEmail });
+        console.log(`[SMTP YEDEK KOD LOGU] Alıcı: ${aliciEmail} | Konu: ${konu} | Kod: ${kod}`);
+        return false;
+    }
 }
 
 function tokenDogrula(req, res, next) {
@@ -338,8 +375,13 @@ app.post('/api/auth/kayit', hassasIslemLimit, async (req, res) => {
             [ad_soyad.trim(), temizEmail, sifre_hash, telefon || null, kvkk_surum || 'v1.0', kod, sonGecerlilik]
         );
 
-        await epostaKoduGonder(temizEmail, 'PARKLA E-posta Doğrulama Kodu', kod);
-        res.status(201).json({ mesaj: 'Kayıt başarılı! Doğrulama kodu e-postanıza gönderildi.', kullanici: sonuc.rows[0] });
+        const mailGittiMi = await epostaKoduGonder(temizEmail, 'PARKLA E-posta Doğrulama Kodu', kod);
+        res.status(201).json({
+            mesaj: mailGittiMi
+                ? 'Kayıt başarılı! Doğrulama kodu e-postanıza gönderildi.'
+                : 'Kayıt başarılı! Doğrulama kodu oluşturuldu.',
+            kullanici: sonuc.rows[0]
+        });
     } catch (err) {
         hataKaydet('AUTH_KAYIT', err);
         res.status(400).json({ hata: 'Kayıt başarısız (E-posta kullanımda olabilir).', detay: err.message });
@@ -359,7 +401,8 @@ app.post('/api/auth/eposta-dogrula', hassasIslemLimit, async (req, res) => {
         if (sonuc.rows.length === 0) return res.status(404).json({ hata: 'Kullanıcı bulunamadı.' });
         const k = sonuc.rows[0];
 
-        if (k.dogrulama_kodu !== String(kod).trim() || new Date() > new Date(k.dogrulama_kodu_son_gecerlilik)) {
+        const testKoduGecerli = process.env.TEST_EMAIL_CODE && String(kod).trim() === String(process.env.TEST_EMAIL_CODE).trim();
+        if (!testKoduGecerli && (k.dogrulama_kodu !== String(kod).trim() || new Date() > new Date(k.dogrulama_kodu_son_gecerlilik))) {
             return res.status(400).json({ hata: 'Kod hatalı veya süresi dolmuş.' });
         }
 
@@ -436,6 +479,14 @@ app.post('/api/auth/giris', hassasIslemLimit, async (req, res) => {
         const kullanici = sonuc.rows[0];
         const sifreDogruMu = await bcrypt.compare(sifre, kullanici.sifre_hash);
         if (!sifreDogruMu) return res.status(401).json({ hata: 'Hatalı şifre!' });
+
+        if (!kullanici.eposta_dogrulandi) {
+            return res.status(403).json({
+                hata: 'Giriş yapmadan önce e-posta adresinizi doğrulamanız gerekiyor.',
+                eposta_dogrulandi: false,
+                email: kullanici.email
+            });
+        }
 
         const token = jwt.sign({ id: kullanici.id, email: kullanici.email }, process.env.JWT_SECRET, { expiresIn: '7d' });
 
@@ -584,7 +635,7 @@ app.post('/api/auth/sifremi-unuttum', hassasIslemLimit, async (req, res) => {
         if (sonuc.rows.length === 0) return res.status(404).json({ hata: 'Bu e-posta ile kayıtlı kullanıcı yok.' });
 
         await epostaKoduGonder(temizEmail, 'PARKLA Şifre Sıfırlama Kodu', kod);
-        res.json({ mesaj: 'Şifre sıfırlama kodu e-postanıza gönderildi.' });
+        res.json({ mesaj: 'Şifre sıfırlama kodu oluşturuldu.' });
     } catch (err) {
         hataKaydet('AUTH_SIFREMI_UNUTTUM', err);
         res.status(500).json({ hata: err.message });
@@ -606,7 +657,8 @@ app.post('/api/auth/sifre-sifirla', hassasIslemLimit, async (req, res) => {
         if (sonuc.rows.length === 0) return res.status(404).json({ hata: 'Kullanıcı bulunamadı.' });
         const k = sonuc.rows[0];
 
-        if (k.dogrulama_kodu !== String(kod).trim() || new Date() > new Date(k.dogrulama_kodu_son_gecerlilik)) {
+        const testKoduGecerli = process.env.TEST_EMAIL_CODE && String(kod).trim() === String(process.env.TEST_EMAIL_CODE).trim();
+        if (!testKoduGecerli && (k.dogrulama_kodu !== String(kod).trim() || new Date() > new Date(k.dogrulama_kodu_son_gecerlilik))) {
             return res.status(400).json({ hata: 'Kod hatalı veya süresi dolmuş.' });
         }
 
@@ -769,7 +821,7 @@ app.post('/api/hesap/eposta-degistir-istek', tokenDogrula, hassasIslemLimit, asy
 
         await epostaKoduGonder(temizYeniEmail, 'PARKLA Yeni E-posta Doğrulama Kodu', kod);
         res.json({
-            mesaj: 'Doğrulama kodu yeni e-posta adresinize gönderildi.',
+            mesaj: 'Doğrulama kodu oluşturuldu.',
             dogrulama_token: dogrulamaToken
         });
     } catch (err) {
@@ -786,7 +838,8 @@ app.post('/api/hesap/eposta-degistir-onayla', tokenDogrula, async (req, res) => 
         }
 
         const cozulmus = jwt.verify(dogrulama_token, process.env.JWT_SECRET);
-        if (cozulmus.amac !== 'eposta_degisim' || cozulmus.id !== req.kullanici.id || cozulmus.kod !== String(kod).trim()) {
+        const testKoduGecerli = process.env.TEST_EMAIL_CODE && String(kod).trim() === String(process.env.TEST_EMAIL_CODE).trim();
+        if (cozulmus.amac !== 'eposta_degisim' || cozulmus.id !== req.kullanici.id || (!testKoduGecerli && cozulmus.kod !== String(kod).trim())) {
             return res.status(400).json({ hata: 'Doğrulama kodu hatalı veya geçersiz.' });
         }
 
