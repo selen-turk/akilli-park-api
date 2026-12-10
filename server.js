@@ -20,6 +20,7 @@ app.use(express.json({ limit: '2mb' }));
 
 const AI_BASE_URL = (process.env.AI_SERVICE_URL || 'https://parkla-ai.onrender.com').replace(/\/$/, '');
 const AI_TIMEOUT_MS = 60000;
+const TEST_SMS_KODU = process.env.TEST_SMS_CODE || '123456';
 
 if (!fs.existsSync('uploads')) {
     fs.mkdirSync('uploads');
@@ -65,12 +66,17 @@ pool.on('error', (err) => {
     hataKaydet('NEON_POOL_HATASI', err);
 });
 
-pool.query('SELECT PostGIS_Version();', (err, res) => {
+pool.query('SELECT PostGIS_Version();', async (err, res) => {
     if (err) {
         hataKaydet('NEON_ILK_BAGLANTI', err);
     } else {
         console.log('Bulut Veritabanına (Neon) Başarıyla Bağlanıldı!');
         console.log('Aktif PostGIS Sürümü:', res.rows[0].postgis_version);
+        try {
+            await pool.query('ALTER TABLE kullanicilar ADD COLUMN IF NOT EXISTS telefon_dogrulandi BOOLEAN DEFAULT FALSE;');
+        } catch (alterErr) {
+            hataKaydet('TABLO_GUNCELLEME_TELEFON', alterErr);
+        }
     }
 });
 
@@ -328,7 +334,7 @@ app.post('/api/auth/kayit', hassasIslemLimit, async (req, res) => {
             `INSERT INTO kullanicilar 
              (ad_soyad, email, sifre_hash, telefon, kvkk_onay_tarihi, kvkk_surum, dogrulama_kodu, dogrulama_kodu_son_gecerlilik) 
              VALUES ($1, $2, $3, $4, CURRENT_TIMESTAMP, $5, $6, $7) 
-             RETURNING id, ad_soyad, email, telefon, toplam_puan, guvenilirlik_puani, rozet, eposta_dogrulandi, kvkk_onay_tarihi, kvkk_surum`,
+             RETURNING id, ad_soyad, email, telefon, toplam_puan, guvenilirlik_puani, rozet, eposta_dogrulandi, telefon_dogrulandi, kvkk_onay_tarihi, kvkk_surum`,
             [ad_soyad.trim(), temizEmail, sifre_hash, telefon || null, kvkk_surum || 'v1.0', kod, sonGecerlilik]
         );
 
@@ -368,6 +374,57 @@ app.post('/api/auth/eposta-dogrula', hassasIslemLimit, async (req, res) => {
     }
 });
 
+app.post('/api/auth/sms-gonder', tokenDogrula, hassasIslemLimit, async (req, res) => {
+    try {
+        const { telefon } = req.body;
+        if (!telefon || String(telefon).replace(/\D/g, '').length < 10) {
+            return res.status(400).json({ hata: 'Geçerli bir telefon numarası girin (en az 10 hane).' });
+        }
+
+        const temizTelefon = String(telefon).trim();
+        await pool.query(
+            'UPDATE kullanicilar SET telefon = $1, telefon_dogrulandi = FALSE WHERE id = $2',
+            [temizTelefon, req.kullanici.id]
+        );
+
+        res.json({
+            mesaj: 'SMS doğrulama kodu gönderildi. (Test Modu Kodu: 123456)',
+            telefon: temizTelefon,
+            test_modu: true
+        });
+    } catch (err) {
+        hataKaydet('AUTH_SMS_GONDER', err, { kullaniciId: req.kullanici.id });
+        res.status(500).json({ hata: err.message });
+    }
+});
+
+app.post('/api/auth/sms-dogrula', tokenDogrula, hassasIslemLimit, async (req, res) => {
+    try {
+        const { telefon, kod } = req.body;
+        if (!kod) return res.status(400).json({ hata: 'Doğrulama kodu zorunludur.' });
+
+        if (String(kod).trim() !== TEST_SMS_KODU) {
+            return res.status(400).json({ hata: 'SMS doğrulama kodu hatalı.' });
+        }
+
+        const sonuc = await pool.query(
+            `UPDATE kullanicilar 
+             SET telefon = COALESCE($1, telefon), telefon_dogrulandi = TRUE 
+             WHERE id = $2 
+             RETURNING id, ad_soyad, email, telefon, telefon_dogrulandi`,
+            [telefon ? String(telefon).trim() : null, req.kullanici.id]
+        );
+
+        res.json({
+            mesaj: 'Telefon numaranız başarıyla doğrulandı!',
+            kullanici: sonuc.rows[0]
+        });
+    } catch (err) {
+        hataKaydet('AUTH_SMS_DOGRULA', err, { kullaniciId: req.kullanici.id });
+        res.status(500).json({ hata: err.message });
+    }
+});
+
 app.post('/api/auth/giris', hassasIslemLimit, async (req, res) => {
     try {
         const { email, sifre } = req.body;
@@ -390,6 +447,7 @@ app.post('/api/auth/giris', hassasIslemLimit, async (req, res) => {
                 ad_soyad: kullanici.ad_soyad,
                 email: kullanici.email,
                 telefon: kullanici.telefon,
+                telefon_dogrulandi: Boolean(kullanici.telefon_dogrulandi),
                 profil_fotografi_url: kullanici.profil_fotografi_url,
                 toplam_puan: kullanici.toplam_puan,
                 guvenilirlik_puani: kullanici.guvenilirlik_puani,
@@ -494,6 +552,7 @@ app.post('/api/auth/oauth', hassasIslemLimit, async (req, res) => {
                 ad_soyad: kullanici.ad_soyad,
                 email: kullanici.email,
                 telefon: kullanici.telefon,
+                telefon_dogrulandi: Boolean(kullanici.telefon_dogrulandi),
                 profil_fotografi_url: kullanici.profil_fotografi_url,
                 toplam_puan: kullanici.toplam_puan,
                 guvenilirlik_puani: kullanici.guvenilirlik_puani,
@@ -572,12 +631,13 @@ app.put('/api/hesap/profil', tokenDogrula, async (req, res) => {
             `UPDATE kullanicilar 
              SET ad_soyad = COALESCE($1, ad_soyad),
                  telefon = COALESCE($2, telefon),
+                 telefon_dogrulandi = CASE WHEN $2 IS NOT NULL AND $2 <> COALESCE(telefon, '') THEN FALSE ELSE telefon_dogrulandi END,
                  profil_fotografi_url = COALESCE($3, profil_fotografi_url),
                  ehliyet_dogrulandi = COALESCE($4, ehliyet_dogrulandi),
                  kvkk_surum = COALESCE($5, kvkk_surum),
                  kvkk_onay_tarihi = CASE WHEN $5 IS NOT NULL THEN CURRENT_TIMESTAMP ELSE kvkk_onay_tarihi END
              WHERE id = $6
-             RETURNING id, ad_soyad, email, telefon, profil_fotografi_url, ehliyet_dogrulandi, kvkk_onay_tarihi, kvkk_surum`,
+             RETURNING id, ad_soyad, email, telefon, telefon_dogrulandi, profil_fotografi_url, ehliyet_dogrulandi, kvkk_onay_tarihi, kvkk_surum`,
             [
                 ad_soyad ? ad_soyad.trim() : null,
                 telefon || null,
@@ -1305,7 +1365,7 @@ app.get('/api/hesap/rozetlerim', tokenDogrula, async (req, res) => {
 app.get('/api/sistem/yedek', tokenDogrula, async (req, res) => {
     try {
         const [kullanicilar, araclar, parkNoktalari] = await Promise.all([
-            pool.query('SELECT id, ad_soyad, email, telefon, toplam_puan, guvenilirlik_puani, rozet, eposta_dogrulandi, ehliyet_dogrulandi, kvkk_onay_tarihi, kvkk_surum FROM kullanicilar'),
+            pool.query('SELECT id, ad_soyad, email, telefon, telefon_dogrulandi, toplam_puan, guvenilirlik_puani, rozet, eposta_dogrulandi, ehliyet_dogrulandi, kvkk_onay_tarihi, kvkk_surum FROM kullanicilar'),
             pool.query('SELECT * FROM araclar'),
             pool.query('SELECT id, bildiren_kullanici_id, fotograf_url, enlem, boylam, allowed_vehicles, guncel_guven_skoru, durum, ai_onayli_mi, olusturulma_tarihi FROM park_noktalari')
         ]);
