@@ -12,6 +12,28 @@ const cloudinary = require('cloudinary').v2;
 const fs = require('fs');
 const nodemailer = require('nodemailer');
 const rateLimit = require('express-rate-limit');
+const admin = require('firebase-admin');
+
+let firebaseHazir = false;
+
+try {
+    if (process.env.FIREBASE_SERVICE_ACCOUNT) {
+        const serviceAccount = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT);
+
+        if (admin.apps.length === 0) {
+            admin.initializeApp({
+                credential: admin.credential.cert(serviceAccount)
+            });
+        }
+
+        firebaseHazir = true;
+        console.log('Firebase Admin SDK başarıyla başlatıldı!');
+    } else {
+        console.log('Firebase ortam değişkeni bulunamadı.');
+    }
+} catch (err) {
+    console.error('Firebase başlatma hatası:', err.message);
+}
 
 const app = express();
 app.set('trust proxy', 1);
@@ -211,6 +233,23 @@ async function veritabaniHazirla() {
         ON kullanici_gorev_ilerleme (kullanici_id, donem_anahtari);
     `);
 
+    await pool.query(`
+        CREATE TABLE IF NOT EXISTS kullanici_cihaz_tokenlari (
+            id BIGSERIAL PRIMARY KEY,
+            kullanici_id BIGINT NOT NULL REFERENCES kullanicilar(id) ON DELETE CASCADE,
+            fcm_token TEXT NOT NULL UNIQUE,
+            platform VARCHAR(20) NOT NULL DEFAULT 'android',
+            aktif BOOLEAN NOT NULL DEFAULT TRUE,
+            olusturma_tarihi TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            guncellenme_tarihi TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+    `);
+
+    await pool.query(`
+        CREATE INDEX IF NOT EXISTS idx_cihaz_token_kullanici
+        ON kullanici_cihaz_tokenlari (kullanici_id, aktif);
+    `);
+
     for (const r of ROZET_TANIMLARI_VARSAYILAN) {
         await pool.query(
             `INSERT INTO rozet_tanimlari (kod, rozet_adi, min_puan, odul_xp, ek_odul, odul_aciklama, sira)
@@ -353,6 +392,264 @@ function tokenDogrula(req, res, next) {
 }
 
 // ================= ELA AI MİKROSERVİS YARDIMCILARI =================
+
+function fcmTokenGecerliMi(token) {
+    return typeof token === 'string' &&
+        token.length >= 20 &&
+        token.length <= 4096 &&
+        !/\s/.test(token);
+}
+
+async function kullaniciyaBildirimGonder(kullaniciId, baslik, mesaj, veri = {}) {
+    if (!firebaseHazir || !kullaniciId) return;
+
+    try {
+        await dbHazirBekle();
+
+        const sonuc = await pool.query(
+            `SELECT id, fcm_token, guncellenme_tarihi::text AS kayit_surumu
+             FROM kullanici_cihaz_tokenlari
+             WHERE kullanici_id = $1 AND aktif = TRUE
+             ORDER BY id`,
+            [kullaniciId]
+        );
+
+        const data = Object.fromEntries(
+            Object.entries(veri)
+                .filter(([, deger]) => deger !== null && deger !== undefined)
+                .map(([anahtar, deger]) => [anahtar, String(deger)])
+        );
+
+        for (let i = 0; i < sonuc.rows.length; i += 500) {
+            const cihazlar = sonuc.rows.slice(i, i + 500);
+            let yanit;
+
+            try {
+                yanit = await admin.messaging().sendEachForMulticast({
+                    tokens: cihazlar.map(c => c.fcm_token),
+                    notification: {
+                        title: baslik,
+                        body: mesaj
+                    },
+                    data,
+                    android: {
+                        priority: 'high',
+                        ttl: 3600000
+                    },
+                    apns: {
+                        headers: {
+                            'apns-priority': '10',
+                            'apns-expiration': String(Math.floor(Date.now() / 1000) + 3600)
+                        },
+                        payload: {
+                            aps: {
+                                sound: 'default'
+                            }
+                        }
+                    }
+                });
+            } catch (err) {
+                hataKaydet('FCM_GONDERIM', new Error(err.code || 'Bildirim gönderilemedi.'), { kullaniciId });
+                continue;
+            }
+
+            for (let j = 0; j < yanit.responses.length; j++) {
+                const cevap = yanit.responses[j];
+
+                if (cevap.success) continue;
+
+                const kod = cevap.error?.code;
+
+                if (
+                    kod === 'messaging/registration-token-not-registered' ||
+                    kod === 'messaging/invalid-registration-token'
+                ) {
+                    await pool.query(
+                        `DELETE FROM kullanici_cihaz_tokenlari
+                         WHERE id = $1 AND kullanici_id = $2
+                           AND guncellenme_tarihi = $3::timestamptz`,
+                        [
+                            cihazlar[j].id,
+                            kullaniciId,
+                            cihazlar[j].kayit_surumu
+                        ]
+                    );
+                } else {
+                    hataKaydet('FCM_CIHAZ_GONDERIM', new Error(kod || 'Bildirim gönderilemedi.'), { kullaniciId });
+                }
+            }
+        }
+    } catch (err) {
+        hataKaydet('FCM_BILDIRIM', new Error(err.code || 'Bildirim işlemi başarısız.'), { kullaniciId });
+    }
+}
+
+function kazanimBildirimiGonder(kullaniciId, temelXp, gorevSonuc, rozetSonuc, olayTipleri = []) {
+    if (!firebaseHazir) return;
+
+    try {
+        const gorevler = gorevSonuc?.tamamlanan_gorevler || [];
+        const rozetler = (rozetSonuc?.yeni_rozetler || []).filter(
+            r => r.kod !== 'YENI_SURUCU' || Number(r.kazanilan_xp) > 0
+        );
+
+        const toplamXp =
+            Number(temelXp || 0) +
+            Number(gorevSonuc?.gorev_bonus_xp || 0) +
+            Number(rozetSonuc?.kazanilan_bonus_xp || 0);
+
+        if (toplamXp <= 0 && gorevler.length === 0 && rozetler.length === 0) return;
+
+        let baslik = 'PARKLA - Yeni kazanım';
+        const parcalar = [];
+
+        if (olayTipleri.includes('park_ekle') && temelXp > 0) {
+            baslik = 'Park bildirimin kaydedildi';
+        } else if (olayTipleri.includes('park_guncelle') && temelXp > 0) {
+            baslik = 'Park durumu güncellendi';
+        } else if (olayTipleri.includes('park_oyla') && temelXp > 0) {
+            baslik = 'Oyun kaydedildi';
+        }
+
+        if (toplamXp > 0) {
+            parcalar.push(`+${toplamXp} XP kazandın!`);
+        }
+
+        if (gorevler.length > 0) {
+            parcalar.push(`Tamamlanan görev: ${gorevler.map(g => g.baslik).join(', ')}.`);
+        }
+
+        if (rozetler.length > 0) {
+            parcalar.push(`Rozet: ${rozetler.map(r => r.rozet_adi).join(', ')}.`);
+        }
+
+        if (gorevler.length > 0 || rozetler.length > 0) {
+            baslik = 'Tebrikler! Yeni kazanımların var';
+        }
+
+        void kullaniciyaBildirimGonder(
+            kullaniciId,
+            baslik,
+            parcalar.join(' ').slice(0, 350),
+            {
+                tip: 'kazanim',
+                ekran: 'kazanimlar',
+                kazanilan_xp: toplamXp,
+                gorev_kodlari: gorevler.map(g => g.kod).join(','),
+                rozet_kodlari: rozetler.map(r => r.kod).join(',')
+            }
+        );
+    } catch (err) {
+        hataKaydet('FCM_KAZANIM', new Error(err.code || 'Bildirim hazırlanamadı.'), { kullaniciId });
+    }
+}
+
+app.post('/api/bildirimler/token', tokenDogrula, async (req, res) => {
+    const kullaniciId = req.kullanici.id;
+    const { fcm_token, platform, eski_fcm_token } = req.body || {};
+
+    const temizPlatform = typeof platform === 'string'
+        ? platform.trim().toLowerCase()
+        : '';
+
+    if (!fcmTokenGecerliMi(fcm_token) ||
+        !['android', 'ios', 'web'].includes(temizPlatform)) {
+        return res.status(400).json({
+            hata: 'Geçerli fcm_token ve platform zorunludur.'
+        });
+    }
+
+    if (eski_fcm_token != null && !fcmTokenGecerliMi(eski_fcm_token)) {
+        return res.status(400).json({
+            hata: 'eski_fcm_token geçersiz.'
+        });
+    }
+
+    let client;
+
+    try {
+        await dbHazirBekle();
+        client = await pool.connect();
+        await client.query('BEGIN');
+
+        await client.query(
+            `INSERT INTO kullanici_cihaz_tokenlari
+                (kullanici_id, fcm_token, platform, aktif)
+             VALUES ($1, $2, $3, TRUE)
+             ON CONFLICT (fcm_token) DO UPDATE SET
+                kullanici_id = EXCLUDED.kullanici_id,
+                platform = EXCLUDED.platform,
+                aktif = TRUE,
+                guncellenme_tarihi = CURRENT_TIMESTAMP`,
+            [kullaniciId, fcm_token, temizPlatform]
+        );
+
+        if (eski_fcm_token && eski_fcm_token !== fcm_token) {
+            await client.query(
+                `DELETE FROM kullanici_cihaz_tokenlari
+                 WHERE kullanici_id = $1 AND fcm_token = $2`,
+                [kullaniciId, eski_fcm_token]
+            );
+        }
+
+        await client.query('COMMIT');
+
+        return res.json({
+            mesaj: 'Bildirim cihazı kaydedildi.',
+            kaydedildi: true
+        });
+    } catch (err) {
+        if (client) {
+            await client.query('ROLLBACK').catch(() => {});
+        }
+
+        hataKaydet('FCM_TOKEN_KAYIT', new Error(err.code || 'Cihaz kaydedilemedi.'), { kullaniciId });
+
+        if (err.code === '23503') {
+            return res.status(404).json({
+                hata: 'Kullanıcı bulunamadı.'
+            });
+        }
+
+        return res.status(500).json({
+            hata: 'Bildirim cihazı kaydedilemedi.'
+        });
+    } finally {
+        if (client) client.release();
+    }
+});
+
+app.delete('/api/bildirimler/token', tokenDogrula, async (req, res) => {
+    const kullaniciId = req.kullanici.id;
+    const { fcm_token } = req.body || {};
+
+    if (!fcmTokenGecerliMi(fcm_token)) {
+        return res.status(400).json({
+            hata: 'Geçerli fcm_token zorunludur.'
+        });
+    }
+
+    try {
+        await dbHazirBekle();
+
+        await pool.query(
+            `DELETE FROM kullanici_cihaz_tokenlari
+             WHERE kullanici_id = $1 AND fcm_token = $2`,
+            [kullaniciId, fcm_token]
+        );
+
+        return res.json({
+            mesaj: 'Bildirim cihazı kaldırıldı.',
+            silindi: true
+        });
+    } catch (err) {
+        hataKaydet('FCM_TOKEN_SIL', new Error(err.code || 'Cihaz kaldırılamadı.'), { kullaniciId });
+
+        return res.status(500).json({
+            hata: 'Bildirim cihazı kaldırılamadı.'
+        });
+    }
+});
 
 async function aiDosyaGonder(endpoint, buffer, dosyaAdi = 'image.jpg', mimeType = 'image/jpeg', ekAlanlar = {}) {
     const controller = new AbortController();
@@ -703,6 +1000,7 @@ async function islemOdulVeGorevIsle(kullaniciId, puanIslemleri = [], gorevOlayla
 
         const rozetSonuc = await rozetKontrolEtVeOdulVer(client, kullaniciId);
         await client.query('COMMIT');
+        kazanimBildirimiGonder(kullaniciId, temelXp, gorevSonuc, rozetSonuc, gorevOlaylari);
 
         return {
             eklendi: temelXp > 0,
@@ -732,6 +1030,7 @@ async function kullaniciKazanimlariGetir(kullaniciId) {
         await client.query('BEGIN');
         rozetSonuc = await rozetKontrolEtVeOdulVer(client, kullaniciId);
         await client.query('COMMIT');
+        kazanimBildirimiGonder(kullaniciId, 0, null, rozetSonuc);
     } catch (err) {
         await client.query('ROLLBACK').catch(() => {});
         throw err;
@@ -1818,6 +2117,19 @@ app.post('/api/park/ekle', tokenDogrula, upload.single('fotograf'), async (req, 
 
             const guncelPark = guncelSonuc.rows[0];
             const ayniKullaniciMi = Number(hedefPark.bildiren_kullanici_id) === Number(kullaniciId);
+            if (guncelPark && !ayniKullaniciMi) {
+                void kullaniciyaBildirimGonder(
+                    hedefPark.bildiren_kullanici_id,
+                    'Park noktanın durumu değişti',
+                    `Bildirdiğin park noktası güncellendi: ${bildirilenDurum === 'bos' ? 'Boş' : 'Dolu'}.`,
+                    {
+                        tip: 'park_durum',
+                        ekran: 'park_detay',
+                        park_id: guncelPark.id,
+                        durum: bildirilenDurum
+                    }
+                );
+            }
             let odulSonuc = {
                 eklendi: false,
                 temel_xp: 0,
@@ -1972,7 +2284,7 @@ app.post('/api/park/oyla', tokenDogrula, async (req, res) => {
         if (parkKontrol.rows.length === 0) return res.status(404).json({ hata: 'Park noktası bulunamadı.' });
 
         const park = parkKontrol.rows[0];
-        if (park.bildiren_kullanici_id === kullaniciId) {
+        if (String(park.bildiren_kullanici_id) === String(kullaniciId)) {
             return res.status(403).json({ hata: 'Kendi park bildiriminize oy veremezsiniz.' });
         }
 
@@ -2039,6 +2351,24 @@ app.post('/api/park/oyla', tokenDogrula, async (req, res) => {
             [{ puan: 5, aciklama: 'Park durumu oylaması', tekilAnahtar: `PARK_OY_${park_id}_${kullaniciId}` }],
             ['park_oyla']
         );
+
+        if (odulSonuc.eklendi) {
+            void kullaniciyaBildirimGonder(
+                park.bildiren_kullanici_id,
+                oy_tipi === 'artik_dolu'
+                    ? 'Park noktan için yeni durum oyu'
+                    : 'Park bildirimin oy aldı',
+                oy_tipi === 'artik_dolu'
+                    ? 'Bir kullanıcı park noktasının artık dolu olduğunu belirtti.'
+                    : 'Bir kullanıcı park noktasının hâlâ boş olduğunu belirtti.',
+                {
+                    tip: 'park_oy',
+                    ekran: 'park_detay',
+                    park_id,
+                    oy_tipi
+                }
+            );
+        }
 
         res.json({
             mesaj: `Oyunuz kaydedildi ve +5 XP${bonusMesajiOlustur(odulSonuc)} kazandınız!`,
