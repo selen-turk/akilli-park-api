@@ -12,7 +12,8 @@ const cloudinary = require('cloudinary').v2;
 const fs = require('fs');
 const nodemailer = require('nodemailer');
 const rateLimit = require('express-rate-limit');
-const admin = require('firebase-admin');
+const { initializeApp, cert, getApps } = require('firebase-admin/app');
+const { getMessaging } = require('firebase-admin/messaging');
 
 let firebaseHazir = false;
 
@@ -20,9 +21,9 @@ try {
     if (process.env.FIREBASE_SERVICE_ACCOUNT) {
         const serviceAccount = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT);
 
-        if (admin.apps.length === 0) {
-            admin.initializeApp({
-                credential: admin.credential.cert(serviceAccount)
+        if (getApps().length === 0) {
+            initializeApp({
+                credential: cert(serviceAccount)
             });
         }
 
@@ -425,7 +426,7 @@ async function kullaniciyaBildirimGonder(kullaniciId, baslik, mesaj, veri = {}) 
             let yanit;
 
             try {
-                yanit = await admin.messaging().sendEachForMulticast({
+                yanit = await getMessaging().sendEachForMulticast({
                     tokens: cihazlar.map(c => c.fcm_token),
                     notification: {
                         title: baslik,
