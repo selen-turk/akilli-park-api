@@ -1532,7 +1532,20 @@ app.get('/api/hesap/rozetlerim', tokenDogrula, async (req, res) => {
 
 // ================= YEDEKLEME VE ZAMANLANMIŞ GÖREVLER =================
 
-app.get('/api/sistem/yedek', tokenDogrula, async (req, res) => {
+app.get('/api/sistem/yedek', async (req, res) => {
+    const adminAnahtari = process.env.ADMIN_API_KEY;
+    const gelenAnahtar = req.headers['x-admin-key'];
+
+    if (!adminAnahtari) {
+        return res.status(403).json({ hata: 'Yedekleme uç noktası devre dışı.' });
+    }
+
+    const beklenenBuf = Buffer.from(adminAnahtari, 'utf8');
+    const gelenBuf = Buffer.from(String(gelenAnahtar || ''), 'utf8');
+    if (beklenenBuf.length !== gelenBuf.length || !crypto.timingSafeEqual(beklenenBuf, gelenBuf)) {
+        return res.status(403).json({ hata: 'Bu işlem için yetkiniz yok.' });
+    }
+
     try {
         const [kullanicilar, araclar, parkNoktalari] = await Promise.all([
             pool.query('SELECT id, ad_soyad, email, telefon, telefon_dogrulandi, toplam_puan, guvenilirlik_puani, rozet, eposta_dogrulandi, ehliyet_dogrulandi, kvkk_onay_tarihi, kvkk_surum FROM kullanicilar'),
