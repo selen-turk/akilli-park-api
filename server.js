@@ -1019,52 +1019,36 @@ app.post('/api/auth/giris', hassasIslemLimit, async (req, res) => {
     }
 });
 
+// Sadece Google ile Giriş (Apple ve Facebook kapalı)
 app.post('/api/auth/oauth', hassasIslemLimit, async (req, res) => {
     try {
-        const { provider, id_token, access_token, email, ad_soyad, profil_fotografi_url, kvkk_surum } = req.body;
-        const gecerliSaglayicilar = ['google', 'apple', 'facebook'];
+        const { provider, id_token, access_token, ad_soyad, profil_fotografi_url, kvkk_surum } = req.body;
+        const saglayici = String(provider || '').toLowerCase();
 
-        if (!provider || !gecerliSaglayicilar.includes(provider.toLowerCase())) {
-            return res.status(400).json({ hata: 'Geçersiz OAuth sağlayıcısı (google, apple, facebook).' });
+        if (saglayici !== 'google') {
+            return res.status(400).json({ hata: 'Şu an sadece Google ile giriş desteklenmektedir.' });
         }
 
-        let dogrulanmisEmail = email ? email.trim().toLowerCase() : null;
-        let dogrulanmisAd = ad_soyad || null;
-        let dogrulanmisFoto = profil_fotografi_url || null;
-
-        if (provider.toLowerCase() === 'google') {
-            if (!id_token && !access_token) {
-                return res.status(400).json({ hata: 'Google doğrulama tokenı gerekli.' });
-            }
-            const googleUrl = id_token
-                ? `https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(id_token)}`
-                : `https://www.googleapis.com/oauth2/v3/userinfo?access_token=${encodeURIComponent(access_token)}`;
-
-            const googleYanit = await axios.get(googleUrl, { timeout: 8000 });
-            if (!googleYanit.data?.email) {
-                return res.status(401).json({ hata: 'Google hesabı doğrulanamadı.' });
-            }
-            dogrulanmisEmail = googleYanit.data.email.toLowerCase();
-            dogrulanmisAd = googleYanit.data.name || dogrulanmisAd || dogrulanmisEmail.split('@')[0];
-            dogrulanmisFoto = googleYanit.data.picture || dogrulanmisFoto;
-        } else if (provider.toLowerCase() === 'facebook') {
-            if (!access_token) return res.status(400).json({ hata: 'Facebook access_token gerekli.' });
-            const fbYanit = await axios.get(
-                `https://graph.facebook.com/me?fields=id,name,email,picture&access_token=${encodeURIComponent(access_token)}`,
-                { timeout: 8000 }
-            );
-            dogrulanmisEmail = (fbYanit.data?.email || dogrulanmisEmail)?.toLowerCase();
-            dogrulanmisAd = fbYanit.data?.name || dogrulanmisAd;
-            dogrulanmisFoto = fbYanit.data?.picture?.data?.url || dogrulanmisFoto;
-        } else if (provider.toLowerCase() === 'apple') {
-            if (!id_token) return res.status(400).json({ hata: 'Apple id_token gerekli.' });
-            const decodedApple = jwt.decode(id_token);
-            dogrulanmisEmail = (decodedApple?.email || dogrulanmisEmail)?.toLowerCase();
+        if (!id_token && !access_token) {
+            return res.status(400).json({ hata: 'Google doğrulama tokenı gerekli.' });
         }
 
-        if (!dogrulanmisEmail) {
-            return res.status(400).json({ hata: 'Sağlayıcıdan e-posta bilgisi alınamadı.' });
+        const googleUrl = id_token
+            ? `https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(id_token)}`
+            : `https://www.googleapis.com/oauth2/v3/userinfo?access_token=${encodeURIComponent(access_token)}`;
+
+        const googleYanit = await axios.get(googleUrl, { timeout: 8000 });
+        if (!googleYanit.data?.email) {
+            return res.status(401).json({ hata: 'Google hesabı doğrulanamadı.' });
         }
+
+        if (id_token && process.env.GOOGLE_CLIENT_ID && googleYanit.data.aud !== process.env.GOOGLE_CLIENT_ID) {
+            return res.status(401).json({ hata: 'Google token istemci kimliği uyuşmuyor.' });
+        }
+
+        const dogrulanmisEmail = googleYanit.data.email.toLowerCase();
+        const dogrulanmisAd = googleYanit.data.name || ad_soyad || dogrulanmisEmail.split('@')[0];
+        const dogrulanmisFoto = googleYanit.data.picture || profil_fotografi_url || null;
 
         let kullaniciSorgu = await pool.query('SELECT * FROM kullanicilar WHERE email = $1', [dogrulanmisEmail]);
         let kullanici;
@@ -1077,7 +1061,7 @@ app.post('/api/auth/oauth', hassasIslemLimit, async (req, res) => {
                  VALUES ($1, $2, $3, $4, TRUE, CURRENT_TIMESTAMP, $5)
                  RETURNING *`,
                 [
-                    dogrulanmisAd || dogrulanmisEmail.split('@')[0],
+                    dogrulanmisAd,
                     dogrulanmisEmail,
                     rastgeleHash,
                     dogrulanmisFoto,
@@ -1102,7 +1086,7 @@ app.post('/api/auth/oauth', hassasIslemLimit, async (req, res) => {
         const token = jwt.sign({ id: kullanici.id, email: kullanici.email }, process.env.JWT_SECRET, { expiresIn: '7d' });
 
         res.json({
-            mesaj: `${provider} ile giriş başarılı!`,
+            mesaj: 'Google ile giriş başarılı!',
             token,
             kullanici: {
                 id: kullanici.id,
@@ -1120,7 +1104,7 @@ app.post('/api/auth/oauth', hassasIslemLimit, async (req, res) => {
         });
     } catch (err) {
         hataKaydet('AUTH_OAUTH', err);
-        res.status(401).json({ hata: 'Sosyal giriş doğrulaması başarısız.', detay: err.message });
+        res.status(401).json({ hata: 'Google giriş doğrulaması başarısız.', detay: err.message });
     }
 });
 
