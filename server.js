@@ -26,6 +26,22 @@ const AYNI_NOKTA_YARICAP_METRE = 6;
 const AYNI_KULLANICI_TEKRAR_DAKIKA = 10;
 const AKTIF_NOKTA_DAKIKA = 60;
 
+const ROZET_TANIMLARI_VARSAYILAN = [
+    { kod: 'YENI_SURUCU', rozet_adi: 'Yeni Sürücü', min_puan: 0, odul_xp: 0, ek_odul: 'Başlangıç profil unvanı', odul_aciklama: 'Profilde Yeni Sürücü unvanı', sira: 1 },
+    { kod: 'AKTIF_KASIF', rozet_adi: 'Aktif Kaşif', min_puan: 50, odul_xp: 15, ek_odul: 'Kaşif profil etiketi', odul_aciklama: '+15 XP ve Kaşif profil etiketi', sira: 2 },
+    { kod: 'MAHALLE_REHBERI', rozet_adi: 'Mahalle Rehberi', min_puan: 200, odul_xp: 30, ek_odul: 'Rehber profil etiketi', odul_aciklama: '+30 XP ve Rehber profil etiketi', sira: 3 },
+    { kod: 'PARK_USTASI', rozet_adi: 'Park Ustası', min_puan: 500, odul_xp: 50, ek_odul: 'Park Ustası unvanı', odul_aciklama: '+50 XP ve Park Ustası unvanı', sira: 4 }
+];
+
+const GOREV_TANIMLARI_VARSAYILAN = [
+    { kod: 'GUNLUK_PARK_BILDIR_1', baslik: 'Günün İlk Park Bildirimi', aciklama: 'Bugün 1 yeni park noktası bildir.', donem: 'gunluk', olay_tipi: 'park_ekle', hedef_sayi: 1, odul_xp: 10, ek_odul: null, sira: 1 },
+    { kod: 'GUNLUK_OYLAMA_2', baslik: 'Topluluk Doğrulayıcı', aciklama: 'Bugün 2 farklı park noktasına oy ver.', donem: 'gunluk', olay_tipi: 'park_oyla', hedef_sayi: 2, odul_xp: 10, ek_odul: null, sira: 2 },
+    { kod: 'GUNLUK_GUNCELLEME_1', baslik: 'Anlık Durum Güncelle', aciklama: 'Bugün başka bir kullanıcının park noktasının durumunu yeni fotoğrafla güncelle.', donem: 'gunluk', olay_tipi: 'park_guncelle', hedef_sayi: 1, odul_xp: 10, ek_odul: null, sira: 3 },
+    { kod: 'HAFTALIK_PARK_BILDIR_5', baslik: 'Haftanın Kaşifi', aciklama: 'Bu hafta 5 yeni park noktası bildir.', donem: 'haftalik', olay_tipi: 'park_ekle', hedef_sayi: 5, odul_xp: 40, ek_odul: 'Haftanın Kaşifi etiketi', sira: 4 },
+    { kod: 'HAFTALIK_AI_ONAY_3', baslik: 'AI Onaylı Uzman', aciklama: 'Bu hafta 3 AI doğrulamalı park bildirimi yap.', donem: 'haftalik', olay_tipi: 'park_ai_onay', hedef_sayi: 3, odul_xp: 35, ek_odul: 'Doğrulanmış Katkıcı etiketi', sira: 5 },
+    { kod: 'HAFTALIK_OYLAMA_5', baslik: 'Mahalle Gözcüsü', aciklama: 'Bu hafta toplam 5 park oylaması yap.', donem: 'haftalik', olay_tipi: 'park_oyla', hedef_sayi: 5, odul_xp: 25, ek_odul: null, sira: 6 }
+];
+
 if (!fs.existsSync('uploads')) {
     fs.mkdirSync('uploads');
 }
@@ -60,6 +76,47 @@ function koordinatGecerliMi(enlem, boylam) {
     );
 }
 
+function istanbulDonemBilgisi(donem, tarih = new Date()) {
+    const parcalar = new Intl.DateTimeFormat('en-CA', {
+        timeZone: 'Europe/Istanbul',
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit'
+    }).formatToParts(tarih);
+
+    const yil = parseInt(parcalar.find(p => p.type === 'year').value, 10);
+    const ay = parseInt(parcalar.find(p => p.type === 'month').value, 10);
+    const gun = parseInt(parcalar.find(p => p.type === 'day').value, 10);
+
+    if (donem === 'haftalik') {
+        const gecici = new Date(Date.UTC(yil, ay - 1, gun));
+        const haftaGunu = gecici.getUTCDay() || 7;
+        const persembe = new Date(gecici.getTime());
+        persembe.setUTCDate(gecici.getUTCDate() + 4 - haftaGunu);
+        const yilBasi = new Date(Date.UTC(persembe.getUTCFullYear(), 0, 1));
+        const haftaNo = Math.ceil((((persembe - yilBasi) / 86400000) + 1) / 7);
+        const isoYil = persembe.getUTCFullYear();
+        const gelecekPazartesi = new Date(Date.UTC(yil, ay - 1, gun + (8 - haftaGunu), 0, 0, 0) - 3 * 3600 * 1000);
+        return {
+            anahtar: `${isoYil}-W${String(haftaNo).padStart(2, '0')}`,
+            bitis: gelecekPazartesi.toISOString()
+        };
+    }
+
+    const yarinGece = new Date(Date.UTC(yil, ay - 1, gun + 1, 0, 0, 0) - 3 * 3600 * 1000);
+    return {
+        anahtar: `${yil}-${String(ay).padStart(2, '0')}-${String(gun).padStart(2, '0')}`,
+        bitis: yarinGece.toISOString()
+    };
+}
+
+function bonusMesajiOlustur(odulSonuc) {
+    const parcalar = [];
+    if (odulSonuc?.gorev_bonus_xp > 0) parcalar.push(`görev bonusu +${odulSonuc.gorev_bonus_xp} XP`);
+    if (odulSonuc?.rozet_bonus_xp > 0) parcalar.push(`rozet bonusu +${odulSonuc.rozet_bonus_xp} XP`);
+    return parcalar.length > 0 ? ` (${parcalar.join(', ')})` : '';
+}
+
 const genelLimit = rateLimit({
     windowMs: 15 * 60 * 1000,
     max: 150,
@@ -90,22 +147,107 @@ pool.on('error', (err) => {
     hataKaydet('NEON_POOL_HATASI', err);
 });
 
+let dbHazirPromise = null;
+
+async function veritabaniHazirla() {
+    try {
+        await pool.query('ALTER TABLE kullanicilar ADD COLUMN IF NOT EXISTS telefon_dogrulandi BOOLEAN DEFAULT FALSE;');
+    } catch (alterErr) {
+        hataKaydet('TABLO_GUNCELLEME_TELEFON', alterErr);
+    }
+
+    try {
+        await pool.query('ALTER TABLE otoparklar ADD COLUMN IF NOT EXISTS guncellenme_tarihi TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP;');
+    } catch (alterErr) {
+        hataKaydet('TABLO_GUNCELLEME_OTOPARKLAR', alterErr);
+    }
+
+    await pool.query(`
+        CREATE TABLE IF NOT EXISTS rozet_tanimlari (
+            kod VARCHAR(64) PRIMARY KEY,
+            rozet_adi VARCHAR(100) UNIQUE NOT NULL,
+            min_puan INT NOT NULL DEFAULT 0,
+            odul_xp INT NOT NULL DEFAULT 0,
+            ek_odul TEXT,
+            odul_aciklama TEXT,
+            aktif BOOLEAN NOT NULL DEFAULT TRUE,
+            sira INT NOT NULL DEFAULT 0
+        );
+    `);
+
+    await pool.query(`
+        CREATE TABLE IF NOT EXISTS gorev_tanimlari (
+            kod VARCHAR(64) PRIMARY KEY,
+            baslik VARCHAR(120) NOT NULL,
+            aciklama TEXT NOT NULL,
+            donem VARCHAR(16) NOT NULL CHECK (donem IN ('gunluk', 'haftalik')),
+            olay_tipi VARCHAR(64) NOT NULL,
+            hedef_sayi INT NOT NULL CHECK (hedef_sayi > 0),
+            odul_xp INT NOT NULL DEFAULT 0,
+            ek_odul TEXT,
+            aktif BOOLEAN NOT NULL DEFAULT TRUE,
+            sira INT NOT NULL DEFAULT 0
+        );
+    `);
+
+    await pool.query(`
+        CREATE TABLE IF NOT EXISTS kullanici_gorev_ilerleme (
+            id SERIAL PRIMARY KEY,
+            kullanici_id BIGINT NOT NULL,
+            gorev_kodu VARCHAR(64) NOT NULL REFERENCES gorev_tanimlari(kod) ON DELETE CASCADE,
+            donem_anahtari VARCHAR(32) NOT NULL,
+            mevcut_sayi INT NOT NULL DEFAULT 0,
+            tamamlandi_mi BOOLEAN NOT NULL DEFAULT FALSE,
+            odul_verildi_mi BOOLEAN NOT NULL DEFAULT FALSE,
+            tamamlanma_tarihi TIMESTAMPTZ,
+            odul_tarihi TIMESTAMPTZ,
+            guncellenme_tarihi TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE (kullanici_id, gorev_kodu, donem_anahtari)
+        );
+    `);
+
+    await pool.query(`
+        CREATE INDEX IF NOT EXISTS idx_kgi_kullanici_donem
+        ON kullanici_gorev_ilerleme (kullanici_id, donem_anahtari);
+    `);
+
+    for (const r of ROZET_TANIMLARI_VARSAYILAN) {
+        await pool.query(
+            `INSERT INTO rozet_tanimlari (kod, rozet_adi, min_puan, odul_xp, ek_odul, odul_aciklama, sira)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)
+             ON CONFLICT (kod) DO NOTHING`,
+            [r.kod, r.rozet_adi, r.min_puan, r.odul_xp, r.ek_odul, r.odul_aciklama, r.sira]
+        );
+    }
+
+    for (const g of GOREV_TANIMLARI_VARSAYILAN) {
+        await pool.query(
+            `INSERT INTO gorev_tanimlari (kod, baslik, aciklama, donem, olay_tipi, hedef_sayi, odul_xp, ek_odul, sira)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+             ON CONFLICT (kod) DO NOTHING`,
+            [g.kod, g.baslik, g.aciklama, g.donem, g.olay_tipi, g.hedef_sayi, g.odul_xp, g.ek_odul, g.sira]
+        );
+    }
+}
+
+function dbHazirBekle() {
+    if (!dbHazirPromise) {
+        dbHazirPromise = veritabaniHazirla().catch((err) => {
+            dbHazirPromise = null;
+            hataKaydet('VERITABANI_HAZIRLAMA', err);
+            throw err;
+        });
+    }
+    return dbHazirPromise;
+}
+
 pool.query('SELECT PostGIS_Version();', async (err, res) => {
     if (err) {
         hataKaydet('NEON_ILK_BAGLANTI', err);
     } else {
         console.log('Bulut Veritabanına (Neon) Başarıyla Bağlanıldı!');
         console.log('Aktif PostGIS Sürümü:', res.rows[0].postgis_version);
-        try {
-            await pool.query('ALTER TABLE kullanicilar ADD COLUMN IF NOT EXISTS telefon_dogrulandi BOOLEAN DEFAULT FALSE;');
-        } catch (alterErr) {
-            hataKaydet('TABLO_GUNCELLEME_TELEFON', alterErr);
-        }
-        try {
-            await pool.query('ALTER TABLE otoparklar ADD COLUMN IF NOT EXISTS guncellenme_tarihi TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP;');
-        } catch (alterErr) {
-            hataKaydet('TABLO_GUNCELLEME_OTOPARKLAR', alterErr);
-        }
+        await dbHazirBekle().catch(() => {});
     }
 });
 
@@ -295,39 +437,415 @@ async function kullaniciItibariGuncelle(kullaniciId) {
     }
 }
 
-async function otomatikPuanVeRozetEkle(kullaniciId, puan, aciklama, tekilAnahtar = null) {
-    if (tekilAnahtar) {
-        const oncekiKayit = await pool.query(
-            'SELECT id FROM puan_gecmisi WHERE kullanici_id = $1 AND aciklama LIKE $2',
-            [kullaniciId, `%[${tekilAnahtar}]%`]
+// ================= PUAN, GÖREV & ROZET ÖDÜL SİSTEMİ =================
+
+async function gorevIlerlemeGuncelle(client, kullaniciId, olayTipleri = [], miktar = 1) {
+    if (!Array.isArray(olayTipleri) || olayTipleri.length === 0) {
+        return { tamamlanan_gorevler: [], gorev_bonus_xp: 0 };
+    }
+
+    const gorevRes = await client.query(
+        `SELECT kod, baslik, aciklama, donem, olay_tipi, hedef_sayi, odul_xp, ek_odul
+         FROM gorev_tanimlari
+         WHERE aktif = TRUE AND olay_tipi = ANY($1::text[])
+         ORDER BY donem ASC, sira ASC, kod ASC`,
+        [olayTipleri]
+    );
+
+    const tamamlananGorevler = [];
+    let gorevBonusXp = 0;
+
+    for (const gorev of gorevRes.rows) {
+        const donem = istanbulDonemBilgisi(gorev.donem);
+
+        await client.query(
+            `INSERT INTO kullanici_gorev_ilerleme (kullanici_id, gorev_kodu, donem_anahtari, mevcut_sayi)
+             VALUES ($1, $2, $3, 0)
+             ON CONFLICT (kullanici_id, gorev_kodu, donem_anahtari) DO NOTHING`,
+            [kullaniciId, gorev.kod, donem.anahtar]
         );
-        if (oncekiKayit.rows.length > 0) {
-            return false;
+
+        const ilerlemeRes = await client.query(
+            `SELECT * FROM kullanici_gorev_ilerleme
+             WHERE kullanici_id = $1 AND gorev_kodu = $2 AND donem_anahtari = $3
+             FOR UPDATE`,
+            [kullaniciId, gorev.kod, donem.anahtar]
+        );
+
+        const satir = ilerlemeRes.rows[0];
+        if (satir.tamamlandi_mi && satir.odul_verildi_mi) {
+            continue;
+        }
+
+        const hedef = Number(gorev.hedef_sayi);
+        const yeniSayi = satir.tamamlandi_mi
+            ? Number(satir.mevcut_sayi)
+            : Math.min(hedef, Number(satir.mevcut_sayi) + miktar);
+        const yeniTamamlandi = Boolean(satir.tamamlandi_mi || yeniSayi >= hedef);
+        let odulVerildi = Boolean(satir.odul_verildi_mi);
+        let buGorevXp = 0;
+
+        if (yeniTamamlandi && !odulVerildi) {
+            const anahtar = `GOREV_ODUL_${gorev.kod}_${donem.anahtar}`;
+            const odulVarMi = await client.query(
+                'SELECT id FROM puan_gecmisi WHERE kullanici_id = $1 AND POSITION($2 IN aciklama) > 0',
+                [kullaniciId, `[${anahtar}]`]
+            );
+
+            if (odulVarMi.rows.length === 0 && Number(gorev.odul_xp) > 0) {
+                await client.query(
+                    'INSERT INTO puan_gecmisi (kullanici_id, kazanilan_puan, aciklama) VALUES ($1, $2, $3)',
+                    [kullaniciId, Number(gorev.odul_xp), `${gorev.baslik} görevi ödülü [${anahtar}]`]
+                );
+                await client.query(
+                    'UPDATE kullanicilar SET toplam_puan = COALESCE(toplam_puan, 0) + $1 WHERE id = $2',
+                    [Number(gorev.odul_xp), kullaniciId]
+                );
+                buGorevXp = Number(gorev.odul_xp);
+                gorevBonusXp += buGorevXp;
+            }
+
+            odulVerildi = true;
+            tamamlananGorevler.push({
+                kod: gorev.kod,
+                baslik: gorev.baslik,
+                donem: gorev.donem,
+                donem_anahtari: donem.anahtar,
+                kazanilan_xp: buGorevXp,
+                ek_odul: gorev.ek_odul || null
+            });
+        }
+
+        await client.query(
+            `UPDATE kullanici_gorev_ilerleme
+             SET mevcut_sayi = $1,
+                 tamamlandi_mi = $2,
+                 odul_verildi_mi = $3,
+                 tamamlanma_tarihi = CASE WHEN $2 AND tamamlanma_tarihi IS NULL THEN CURRENT_TIMESTAMP ELSE tamamlanma_tarihi END,
+                 odul_tarihi = CASE WHEN $3 AND odul_tarihi IS NULL THEN CURRENT_TIMESTAMP ELSE odul_tarihi END,
+                 guncellenme_tarihi = CURRENT_TIMESTAMP
+             WHERE id = $4`,
+            [yeniSayi, yeniTamamlandi, odulVerildi, satir.id]
+        );
+    }
+
+    return {
+        tamamlanan_gorevler: tamamlananGorevler,
+        gorev_bonus_xp: gorevBonusXp
+    };
+}
+
+async function rozetKontrolEtVeOdulVer(client, kullaniciId) {
+    const puanRes = await client.query(
+        'SELECT COALESCE(toplam_puan, 0)::INT AS toplam_puan FROM kullanicilar WHERE id = $1 FOR UPDATE',
+        [kullaniciId]
+    );
+    if (puanRes.rows.length === 0) {
+        return {
+            toplam_puan: 0,
+            en_yuksek_rozet: 'Yeni Sürücü',
+            yeni_rozetler: [],
+            kazanilan_bonus_xp: 0,
+            rozet_tanimlari: []
+        };
+    }
+
+    const rozetTanimRes = await client.query(
+        `SELECT kod, rozet_adi, min_puan, odul_xp, ek_odul, odul_aciklama, sira
+         FROM rozet_tanimlari
+         WHERE aktif = TRUE
+         ORDER BY min_puan ASC, sira ASC`
+    );
+    const rozetTanimlari = rozetTanimRes.rows;
+
+    let toplam = puanRes.rows[0].toplam_puan;
+    const mevcutRes = await client.query(
+        'SELECT rozet_adi FROM kullanici_rozetleri WHERE kullanici_id = $1',
+        [kullaniciId]
+    );
+    const mevcutSet = new Set(mevcutRes.rows.map(r => r.rozet_adi));
+    const yeniRozetler = [];
+    let toplamBonusXp = 0;
+
+    const maxTur = Math.max(1, rozetTanimlari.length);
+    for (let tur = 0; tur < maxTur; tur++) {
+        let degisti = false;
+
+        for (const rozet of rozetTanimlari) {
+            if (toplam < Number(rozet.min_puan)) continue;
+
+            let buRozetYeniMi = false;
+            if (!mevcutSet.has(rozet.rozet_adi)) {
+                await client.query(
+                    'INSERT INTO kullanici_rozetleri (kullanici_id, rozet_adi) VALUES ($1, $2)',
+                    [kullaniciId, rozet.rozet_adi]
+                );
+                mevcutSet.add(rozet.rozet_adi);
+                buRozetYeniMi = true;
+            }
+
+            let buRozetXp = 0;
+            const odulXp = Number(rozet.odul_xp || 0);
+            if (odulXp > 0) {
+                const anahtar = `ROZET_ODUL_${rozet.kod}`;
+                const odulVarMi = await client.query(
+                    'SELECT id FROM puan_gecmisi WHERE kullanici_id = $1 AND POSITION($2 IN aciklama) > 0',
+                    [kullaniciId, `[${anahtar}]`]
+                );
+                if (odulVarMi.rows.length === 0) {
+                    await client.query(
+                        'INSERT INTO puan_gecmisi (kullanici_id, kazanilan_puan, aciklama) VALUES ($1, $2, $3)',
+                        [kullaniciId, odulXp, `${rozet.rozet_adi} rozeti kazanım bonusu [${anahtar}]`]
+                    );
+                    const guncelRes = await client.query(
+                        'UPDATE kullanicilar SET toplam_puan = COALESCE(toplam_puan, 0) + $1 WHERE id = $2 RETURNING toplam_puan',
+                        [odulXp, kullaniciId]
+                    );
+                    toplam = Number(guncelRes.rows[0].toplam_puan);
+                    toplamBonusXp += odulXp;
+                    buRozetXp = odulXp;
+                    degisti = true;
+                }
+            }
+
+            if (buRozetYeniMi || buRozetXp > 0) {
+                yeniRozetler.push({
+                    kod: rozet.kod,
+                    rozet_adi: rozet.rozet_adi,
+                    kazanilan_xp: buRozetXp,
+                    ek_odul: rozet.ek_odul || null,
+                    odul_aciklama: rozet.odul_aciklama || null
+                });
+            }
+        }
+
+        if (!degisti) break;
+    }
+
+    let enYuksekRozet = 'Yeni Sürücü';
+    for (const rozet of rozetTanimlari) {
+        if (toplam >= Number(rozet.min_puan)) {
+            enYuksekRozet = rozet.rozet_adi;
         }
     }
 
-    const sonAciklama = tekilAnahtar ? `${aciklama} [${tekilAnahtar}]` : aciklama;
-
-    await pool.query(
-        'INSERT INTO puan_gecmisi (kullanici_id, kazanilan_puan, aciklama) VALUES ($1, $2, $3)',
-        [kullaniciId, puan, sonAciklama]
+    await client.query(
+        'UPDATE kullanicilar SET rozet = $1 WHERE id = $2',
+        [enYuksekRozet, kullaniciId]
     );
 
-    const guncel = await pool.query(
-        'UPDATE kullanicilar SET toplam_puan = COALESCE(toplam_puan, 0) + $1 WHERE id = $2 RETURNING toplam_puan',
-        [puan, kullaniciId]
-    );
+    return {
+        toplam_puan: toplam,
+        en_yuksek_rozet: enYuksekRozet,
+        yeni_rozetler: yeniRozetler,
+        kazanilan_bonus_xp: toplamBonusXp,
+        rozet_tanimlari: rozetTanimlari
+    };
+}
 
-    if (guncel.rows.length > 0) {
-        const toplam = guncel.rows[0].toplam_puan;
-        let yeniRozet = 'Yeni Sürücü';
-        if (toplam >= 500) yeniRozet = 'Park Ustası';
-        else if (toplam >= 200) yeniRozet = 'Mahalle Rehberi';
-        else if (toplam >= 50) yeniRozet = 'Aktif Kaşif';
+async function islemOdulVeGorevIsle(kullaniciId, puanIslemleri = [], gorevOlaylari = []) {
+    await dbHazirBekle();
+    const client = await pool.connect();
 
-        await pool.query('UPDATE kullanicilar SET rozet = $1 WHERE id = $2', [yeniRozet, kullaniciId]);
+    try {
+        await client.query('BEGIN');
+
+        const kRes = await client.query(
+            'SELECT id, COALESCE(toplam_puan, 0)::INT AS toplam_puan, rozet FROM kullanicilar WHERE id = $1 FOR UPDATE',
+            [kullaniciId]
+        );
+        if (kRes.rows.length === 0) {
+            await client.query('ROLLBACK');
+            return {
+                eklendi: false,
+                temel_xp: 0,
+                gorev_bonus_xp: 0,
+                rozet_bonus_xp: 0,
+                toplam_kazanilan_xp: 0,
+                toplam_puan: 0,
+                aktif_rozet: 'Yeni Sürücü',
+                yeni_rozetler: [],
+                tamamlanan_gorevler: []
+            };
+        }
+
+        let temelXp = 0;
+        for (const islem of puanIslemleri) {
+            const { puan, aciklama, tekilAnahtar } = islem;
+            if (!puan || puan <= 0) continue;
+
+            if (tekilAnahtar) {
+                const oncekiKayit = await client.query(
+                    'SELECT id FROM puan_gecmisi WHERE kullanici_id = $1 AND POSITION($2 IN aciklama) > 0',
+                    [kullaniciId, `[${tekilAnahtar}]`]
+                );
+                if (oncekiKayit.rows.length > 0) {
+                    continue;
+                }
+            }
+
+            const sonAciklama = tekilAnahtar ? `${aciklama} [${tekilAnahtar}]` : aciklama;
+            await client.query(
+                'INSERT INTO puan_gecmisi (kullanici_id, kazanilan_puan, aciklama) VALUES ($1, $2, $3)',
+                [kullaniciId, puan, sonAciklama]
+            );
+            await client.query(
+                'UPDATE kullanicilar SET toplam_puan = COALESCE(toplam_puan, 0) + $1 WHERE id = $2',
+                [puan, kullaniciId]
+            );
+            temelXp += puan;
+        }
+
+        let gorevSonuc = { tamamlanan_gorevler: [], gorev_bonus_xp: 0 };
+        if (temelXp > 0 && gorevOlaylari.length > 0) {
+            gorevSonuc = await gorevIlerlemeGuncelle(client, kullaniciId, gorevOlaylari, 1);
+        }
+
+        const rozetSonuc = await rozetKontrolEtVeOdulVer(client, kullaniciId);
+        await client.query('COMMIT');
+
+        return {
+            eklendi: temelXp > 0,
+            temel_xp: temelXp,
+            gorev_bonus_xp: gorevSonuc.gorev_bonus_xp,
+            rozet_bonus_xp: rozetSonuc.kazanilan_bonus_xp,
+            toplam_kazanilan_xp: temelXp + gorevSonuc.gorev_bonus_xp + rozetSonuc.kazanilan_bonus_xp,
+            toplam_puan: rozetSonuc.toplam_puan,
+            aktif_rozet: rozetSonuc.en_yuksek_rozet,
+            yeni_rozetler: rozetSonuc.yeni_rozetler,
+            tamamlanan_gorevler: gorevSonuc.tamamlanan_gorevler
+        };
+    } catch (err) {
+        await client.query('ROLLBACK').catch(() => {});
+        throw err;
+    } finally {
+        client.release();
     }
-    return true;
+}
+
+async function kullaniciKazanimlariGetir(kullaniciId) {
+    await dbHazirBekle();
+    const client = await pool.connect();
+    let rozetSonuc;
+
+    try {
+        await client.query('BEGIN');
+        rozetSonuc = await rozetKontrolEtVeOdulVer(client, kullaniciId);
+        await client.query('COMMIT');
+    } catch (err) {
+        await client.query('ROLLBACK').catch(() => {});
+        throw err;
+    } finally {
+        client.release();
+    }
+
+    const gunlukDonem = istanbulDonemBilgisi('gunluk');
+    const haftalikDonem = istanbulDonemBilgisi('haftalik');
+
+    const [kullaniciRes, rozetRes, gorevTanimRes, ilerlemeRes, puanGecmisiRes] = await Promise.all([
+        pool.query(
+            'SELECT id, ad_soyad, COALESCE(toplam_puan, 0)::INT AS toplam_puan, rozet, guvenilirlik_puani FROM kullanicilar WHERE id = $1',
+            [kullaniciId]
+        ),
+        pool.query(
+            'SELECT id, rozet_adi, kazanilma_tarihi FROM kullanici_rozetleri WHERE kullanici_id = $1 ORDER BY kazanilma_tarihi ASC',
+            [kullaniciId]
+        ),
+        pool.query(
+            `SELECT kod, baslik, aciklama, donem, olay_tipi, hedef_sayi, odul_xp, ek_odul, sira
+             FROM gorev_tanimlari
+             WHERE aktif = TRUE
+             ORDER BY donem ASC, sira ASC, kod ASC`
+        ),
+        pool.query(
+            `SELECT gorev_kodu, donem_anahtari, mevcut_sayi, tamamlandi_mi, odul_verildi_mi, tamamlanma_tarihi, odul_tarihi
+             FROM kullanici_gorev_ilerleme
+             WHERE kullanici_id = $1 AND donem_anahtari = ANY($2::text[])`,
+            [kullaniciId, [gunlukDonem.anahtar, haftalikDonem.anahtar]]
+        ),
+        pool.query(
+            `SELECT id, kazanilan_puan, aciklama, olusturma_tarihi
+             FROM puan_gecmisi
+             WHERE kullanici_id = $1
+             ORDER BY id DESC
+             LIMIT 20`,
+            [kullaniciId]
+        )
+    ]);
+
+    const kullanici = kullaniciRes.rows[0] || {};
+    const kazanilanMap = new Map(rozetRes.rows.map(r => [r.rozet_adi, r.kazanilma_tarihi]));
+
+    const tumRozetler = rozetSonuc.rozet_tanimlari.map(r => {
+        const odulXp = Number(r.odul_xp || 0);
+        const oduller = [];
+        if (odulXp > 0) oduller.push({ tur: 'xp', deger: odulXp, etiket: `+${odulXp} XP` });
+        if (r.ek_odul) oduller.push({ tur: 'ozellik', deger: r.ek_odul, etiket: r.ek_odul });
+
+        return {
+            kod: r.kod,
+            rozet_adi: r.rozet_adi,
+            min_puan: Number(r.min_puan),
+            odul_xp: odulXp,
+            ek_odul: r.ek_odul || null,
+            odul_aciklama: r.odul_aciklama || (odulXp > 0 ? `+${odulXp} XP` : null),
+            oduller,
+            kazanildi_mi: kazanilanMap.has(r.rozet_adi),
+            kazanilma_tarihi: kazanilanMap.get(r.rozet_adi) || null
+        };
+    });
+
+    const ilerlemeMap = new Map(
+        ilerlemeRes.rows.map(i => [`${i.gorev_kodu}::${i.donem_anahtari}`, i])
+    );
+
+    const formatGorev = (g) => {
+        const donem = g.donem === 'haftalik' ? haftalikDonem : gunlukDonem;
+        const ilerleme = ilerlemeMap.get(`${g.kod}::${donem.anahtar}`);
+        const hedefSayi = Number(g.hedef_sayi);
+        const mevcutSayi = Math.min(hedefSayi, Number(ilerleme?.mevcut_sayi || 0));
+        const odulXp = Number(g.odul_xp || 0);
+
+        return {
+            kod: g.kod,
+            baslik: g.baslik,
+            aciklama: g.aciklama,
+            donem: g.donem,
+            donem_anahtari: donem.anahtar,
+            donem_bitis: donem.bitis,
+            olay_tipi: g.olay_tipi,
+            mevcut_sayi: mevcutSayi,
+            hedef_sayi: hedefSayi,
+            ilerleme_orani: Number((mevcutSayi / hedefSayi).toFixed(2)),
+            tamamlandi_mi: Boolean(ilerleme?.tamamlandi_mi),
+            odul_verildi_mi: Boolean(ilerleme?.odul_verildi_mi),
+            odul_xp: odulXp,
+            ek_odul: g.ek_odul || null,
+            odul_aciklama: [odulXp > 0 ? `+${odulXp} XP` : null, g.ek_odul || null].filter(Boolean).join(' + '),
+            tamamlanma_tarihi: ilerleme?.tamamlanma_tarihi || null,
+            odul_tarihi: ilerleme?.odul_tarihi || null
+        };
+    };
+
+    const tumGorevler = gorevTanimRes.rows.map(formatGorev);
+
+    return {
+        toplam_puan: rozetSonuc.toplam_puan,
+        aktif_rozet: rozetSonuc.en_yuksek_rozet,
+        guvenilirlik_puani: kullanici.guvenilirlik_puani ?? null,
+        yeni_rozetler: rozetSonuc.yeni_rozetler,
+        rozet_bonus_xp: rozetSonuc.kazanilan_bonus_xp,
+        rozetler: rozetRes.rows,
+        tum_rozetler: tumRozetler,
+        donemler: {
+            gunluk: gunlukDonem,
+            haftalik: haftalikDonem
+        },
+        gunluk_gorevler: tumGorevler.filter(g => g.donem === 'gunluk'),
+        haftalik_gorevler: tumGorevler.filter(g => g.donem === 'haftalik'),
+        gorevler: tumGorevler,
+        son_puan_hareketleri: puanGecmisiRes.rows
+    };
 }
 
 app.get('/', (req, res) => {
@@ -792,12 +1310,24 @@ app.post(
                 });
             }
 
-            await otomatikPuanVeRozetEkle(req.kullanici.id, 20, 'Sürücü belgesi doğrulama bonusu', `EHLIYET_ONAY_${req.kullanici.id}`);
+            const odulSonuc = await islemOdulVeGorevIsle(
+                req.kullanici.id,
+                [{ puan: 20, aciklama: 'Sürücü belgesi doğrulama bonusu', tekilAnahtar: `EHLIYET_ONAY_${req.kullanici.id}` }],
+                []
+            );
             await kullaniciItibariGuncelle(req.kullanici.id);
 
             return res.json({
-                mesaj: 'Ehliyetiniz başarıyla doğrulandı!',
+                mesaj: `Ehliyetiniz başarıyla doğrulandı!${bonusMesajiOlustur(odulSonuc)}`,
                 ehliyet_dogrulandi: true,
+                kazanilan_xp: odulSonuc.toplam_kazanilan_xp,
+                temel_xp: odulSonuc.temel_xp,
+                gorev_bonus_xp: odulSonuc.gorev_bonus_xp,
+                rozet_bonus_xp: odulSonuc.rozet_bonus_xp,
+                toplam_puan: odulSonuc.toplam_puan,
+                aktif_rozet: odulSonuc.aktif_rozet,
+                yeni_rozetler: odulSonuc.yeni_rozetler,
+                tamamlanan_gorevler: odulSonuc.tamamlanan_gorevler,
                 on_yuz_analiz: onSonuc,
                 arka_yuz_analiz: arkaSonuc
             });
@@ -899,6 +1429,7 @@ app.delete('/api/hesap/sil', tokenDogrula, async (req, res) => {
     const kullaniciId = req.kullanici.id;
     try {
         await pool.query('DELETE FROM dogrulama_oylari WHERE oy_veren_kullanici_id = $1 OR park_id IN (SELECT id FROM park_noktalari WHERE bildiren_kullanici_id = $1)', [kullaniciId]).catch(() => {});
+        await pool.query('DELETE FROM kullanici_gorev_ilerleme WHERE kullanici_id = $1', [kullaniciId]).catch(() => {});
         await pool.query('DELETE FROM puan_gecmisi WHERE kullanici_id = $1', [kullaniciId]).catch(() => {});
         await pool.query('DELETE FROM favori_otoparklar WHERE kullanici_id = $1', [kullaniciId]).catch(() => {});
         await pool.query('DELETE FROM kullanici_rozetleri WHERE kullanici_id = $1', [kullaniciId]).catch(() => {});
@@ -1303,19 +1834,27 @@ app.post('/api/park/ekle', tokenDogrula, upload.single('fotograf'), async (req, 
 
             const guncelPark = guncelSonuc.rows[0];
             const ayniKullaniciMi = Number(hedefPark.bildiren_kullanici_id) === Number(kullaniciId);
-            let kazanilanXp = 0;
+            let odulSonuc = {
+                eklendi: false,
+                temel_xp: 0,
+                gorev_bonus_xp: 0,
+                rozet_bonus_xp: 0,
+                toplam_kazanilan_xp: 0,
+                toplam_puan: null,
+                aktif_rozet: null,
+                yeni_rozetler: [],
+                tamamlanan_gorevler: []
+            };
             let mesaj = `Park noktası ${bildirilenDurum} olarak doğrulandı ve güncellendi.`;
 
             if (!ayniKullaniciMi) {
-                const odulVerildiMi = await otomatikPuanVeRozetEkle(
+                odulSonuc = await islemOdulVeGorevIsle(
                     kullaniciId,
-                    5,
-                    'Park noktası durum güncellemesi',
-                    `PARK_GUNCELLE_${hedefPark.id}_${kullaniciId}`
+                    [{ puan: 5, aciklama: 'Park noktası durum güncellemesi', tekilAnahtar: `PARK_GUNCELLE_${hedefPark.id}_${kullaniciId}` }],
+                    ['park_guncelle']
                 );
-                if (odulVerildiMi) {
-                    kazanilanXp = 5;
-                    mesaj = `Park noktası ${bildirilenDurum} olarak doğrulandı, güncellendi ve +5 XP kazandınız!`;
+                if (odulSonuc.eklendi) {
+                    mesaj = `Park noktası ${bildirilenDurum} olarak doğrulandı, güncellendi ve +5 XP${bonusMesajiOlustur(odulSonuc)} kazandınız!`;
                 } else {
                     mesaj = `Park noktası ${bildirilenDurum} olarak doğrulandı ve güncellendi. (Bu nokta için güncelleme XP'si daha önce alındı.)`;
                 }
@@ -1327,7 +1866,14 @@ app.post('/api/park/ekle', tokenDogrula, upload.single('fotograf'), async (req, 
                 islem: 'durum_guncellendi',
                 onceki_durum: hedefPark.durum,
                 yeni_durum: bildirilenDurum,
-                kazanilan_xp: kazanilanXp,
+                kazanilan_xp: odulSonuc.toplam_kazanilan_xp,
+                temel_xp: odulSonuc.temel_xp,
+                gorev_bonus_xp: odulSonuc.gorev_bonus_xp,
+                rozet_bonus_xp: odulSonuc.rozet_bonus_xp,
+                toplam_puan: odulSonuc.toplam_puan,
+                aktif_rozet: odulSonuc.aktif_rozet,
+                yeni_rozetler: odulSonuc.yeni_rozetler,
+                tamamlanan_gorevler: odulSonuc.tamamlanan_gorevler,
                 mesaj,
                 park_noktasi: guncelPark,
                 konum: aiKonum,
@@ -1353,18 +1899,32 @@ app.post('/api/park/ekle', tokenDogrula, upload.single('fotograf'), async (req, 
         ]);
 
         const yeniPark = sonuc.rows[0];
-        await otomatikPuanVeRozetEkle(kullaniciId, 15, 'Yeni park bildirimi', `PARK_EKLE_${yeniPark.id}`);
+        const puanIslemleri = [
+            { puan: 15, aciklama: 'Yeni park bildirimi', tekilAnahtar: `PARK_EKLE_${yeniPark.id}` }
+        ];
+        const gorevOlaylari = ['park_ekle'];
         if (aiOnayli) {
-            await otomatikPuanVeRozetEkle(kullaniciId, 10, 'AI doğrulamalı park bildirimi bonusu', `PARK_AI_${yeniPark.id}`);
+            puanIslemleri.push({ puan: 10, aciklama: 'AI doğrulamalı park bildirimi bonusu', tekilAnahtar: `PARK_AI_${yeniPark.id}` });
+            gorevOlaylari.push('park_ai_onay');
         }
+
+        const odulSonuc = await islemOdulVeGorevIsle(kullaniciId, puanIslemleri, gorevOlaylari);
         await kullaniciItibariGuncelle(kullaniciId);
 
+        const bazXp = aiOnayli ? 25 : 15;
         return res.status(201).json({
             islem: 'yeni_kayit',
-            kazanilan_xp: aiOnayli ? 25 : 15,
+            kazanilan_xp: odulSonuc.toplam_kazanilan_xp,
+            temel_xp: odulSonuc.temel_xp,
+            gorev_bonus_xp: odulSonuc.gorev_bonus_xp,
+            rozet_bonus_xp: odulSonuc.rozet_bonus_xp,
+            toplam_puan: odulSonuc.toplam_puan,
+            aktif_rozet: odulSonuc.aktif_rozet,
+            yeni_rozetler: odulSonuc.yeni_rozetler,
+            tamamlanan_gorevler: odulSonuc.tamamlanan_gorevler,
             mesaj: aiOnayli
-                ? 'Park noktası AI tarafından doğrulandı, kaydedildi ve +25 XP kazandınız!'
-                : 'Park noktası eklendi ve +15 XP kazandınız!',
+                ? `Park noktası AI tarafından doğrulandı, kaydedildi ve +${bazXp} XP${bonusMesajiOlustur(odulSonuc)} kazandınız!`
+                : `Park noktası eklendi ve +${bazXp} XP${bonusMesajiOlustur(odulSonuc)} kazandınız!`,
             park_noktasi: yeniPark,
             konum: aiKonum,
             ai_yanit: aiYanit
@@ -1490,9 +2050,22 @@ app.post('/api/park/oyla', tokenDogrula, async (req, res) => {
             await kullaniciItibariGuncelle(park.bildiren_kullanici_id);
         }
 
-        await otomatikPuanVeRozetEkle(kullaniciId, 5, 'Park durumu oylaması', `PARK_OY_${park_id}_${kullaniciId}`);
+        const odulSonuc = await islemOdulVeGorevIsle(
+            kullaniciId,
+            [{ puan: 5, aciklama: 'Park durumu oylaması', tekilAnahtar: `PARK_OY_${park_id}_${kullaniciId}` }],
+            ['park_oyla']
+        );
+
         res.json({
-            mesaj: 'Oyunuz kaydedildi ve +5 XP kazandınız!',
+            mesaj: `Oyunuz kaydedildi ve +5 XP${bonusMesajiOlustur(odulSonuc)} kazandınız!`,
+            kazanilan_xp: odulSonuc.toplam_kazanilan_xp,
+            temel_xp: odulSonuc.temel_xp,
+            gorev_bonus_xp: odulSonuc.gorev_bonus_xp,
+            rozet_bonus_xp: odulSonuc.rozet_bonus_xp,
+            toplam_puan: odulSonuc.toplam_puan,
+            aktif_rozet: odulSonuc.aktif_rozet,
+            yeni_rozetler: odulSonuc.yeni_rozetler,
+            tamamlanan_gorevler: odulSonuc.tamamlanan_gorevler,
             guncel_guven_skoru: guncelGuvenSkoru
         });
     } catch (err) {
@@ -1755,39 +2328,48 @@ app.get('/api/otoparklar/:id/durum', async (req, res) => {
     }
 });
 
-// ================= ÇOKLU ROZET SİSTEMİ =================
+// ================= ROZET, GÖREV VE KAZANIM SİSTEMİ =================
 
 app.get('/api/hesap/rozetlerim', tokenDogrula, async (req, res) => {
     try {
-        const kullaniciId = req.kullanici.id;
-        const puanSonuc = await pool.query('SELECT COALESCE(toplam_puan, 0) AS toplam_puan FROM kullanicilar WHERE id = $1', [kullaniciId]);
-        const toplam = puanSonuc.rows[0]?.toplam_puan || 0;
-
-        const hakEdilenler = ['Yeni Sürücü'];
-        if (toplam >= 50) hakEdilenler.push('Aktif Kaşif');
-        if (toplam >= 200) hakEdilenler.push('Mahalle Rehberi');
-        if (toplam >= 500) hakEdilenler.push('Park Ustası');
-
-        for (const rozetAdi of hakEdilenler) {
-            const varMi = await pool.query(
-                'SELECT id FROM kullanici_rozetleri WHERE kullanici_id = $1 AND rozet_adi = $2',
-                [kullaniciId, rozetAdi]
-            );
-            if (varMi.rows.length === 0) {
-                await pool.query(
-                    'INSERT INTO kullanici_rozetleri (kullanici_id, rozet_adi) VALUES ($1, $2)',
-                    [kullaniciId, rozetAdi]
-                );
-            }
-        }
-
-        const { rows } = await pool.query(
-            'SELECT id, rozet_adi, kazanilma_tarihi FROM kullanici_rozetleri WHERE kullanici_id = $1 ORDER BY kazanilma_tarihi ASC',
-            [kullaniciId]
-        );
-        res.json({ toplam_puan: toplam, rozetler: rows });
+        const veri = await kullaniciKazanimlariGetir(req.kullanici.id);
+        res.json({
+            toplam_puan: veri.toplam_puan,
+            aktif_rozet: veri.aktif_rozet,
+            yeni_rozetler: veri.yeni_rozetler,
+            rozet_bonus_xp: veri.rozet_bonus_xp,
+            rozetler: veri.rozetler,
+            tum_rozetler: veri.tum_rozetler
+        });
     } catch (err) {
         hataKaydet('HESAP_ROZETLERIM', err, { kullaniciId: req.kullanici.id });
+        res.status(500).json({ hata: err.message });
+    }
+});
+
+app.get('/api/gorevler', tokenDogrula, async (req, res) => {
+    try {
+        const veri = await kullaniciKazanimlariGetir(req.kullanici.id);
+        res.json({
+            toplam_puan: veri.toplam_puan,
+            aktif_rozet: veri.aktif_rozet,
+            donemler: veri.donemler,
+            gunluk_gorevler: veri.gunluk_gorevler,
+            haftalik_gorevler: veri.haftalik_gorevler,
+            gorevler: veri.gorevler
+        });
+    } catch (err) {
+        hataKaydet('GOREVLER_LISTELE', err, { kullaniciId: req.kullanici.id });
+        res.status(500).json({ hata: err.message });
+    }
+});
+
+app.get('/api/hesap/kazanimlar', tokenDogrula, async (req, res) => {
+    try {
+        const veri = await kullaniciKazanimlariGetir(req.kullanici.id);
+        res.json(veri);
+    } catch (err) {
+        hataKaydet('HESAP_KAZANIMLAR', err, { kullaniciId: req.kullanici.id });
         res.status(500).json({ hata: err.message });
     }
 });
@@ -1809,10 +2391,14 @@ app.get('/api/sistem/yedek', async (req, res) => {
     }
 
     try {
-        const [kullanicilar, araclar, parkNoktalari] = await Promise.all([
+        await dbHazirBekle();
+        const [kullanicilar, araclar, parkNoktalari, rozetTanimlari, gorevTanimlari, gorevIlerleme] = await Promise.all([
             pool.query('SELECT id, ad_soyad, email, telefon, telefon_dogrulandi, toplam_puan, guvenilirlik_puani, rozet, eposta_dogrulandi, ehliyet_dogrulandi, kvkk_onay_tarihi, kvkk_surum FROM kullanicilar'),
             pool.query('SELECT * FROM araclar'),
-            pool.query('SELECT id, bildiren_kullanici_id, fotograf_url, enlem, boylam, allowed_vehicles, guncel_guven_skoru, durum, ai_onayli_mi, olusturulma_tarihi FROM park_noktalari')
+            pool.query('SELECT id, bildiren_kullanici_id, fotograf_url, enlem, boylam, allowed_vehicles, guncel_guven_skoru, durum, ai_onayli_mi, olusturulma_tarihi FROM park_noktalari'),
+            pool.query('SELECT * FROM rozet_tanimlari ORDER BY sira ASC'),
+            pool.query('SELECT * FROM gorev_tanimlari ORDER BY donem ASC, sira ASC'),
+            pool.query('SELECT * FROM kullanici_gorev_ilerleme ORDER BY id ASC')
         ]);
 
         res.json({
@@ -1820,7 +2406,10 @@ app.get('/api/sistem/yedek', async (req, res) => {
             tablolar: {
                 kullanicilar: kullanicilar.rows,
                 araclar: araclar.rows,
-                park_noktalari: parkNoktalari.rows
+                park_noktalari: parkNoktalari.rows,
+                rozet_tanimlari: rozetTanimlari.rows,
+                gorev_tanimlari: gorevTanimlari.rows,
+                kullanici_gorev_ilerleme: gorevIlerleme.rows
             }
         });
     } catch (err) {
