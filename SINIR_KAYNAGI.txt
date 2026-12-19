@@ -1,0 +1,8 @@
+İstanbul il çokgeni: geoBoundaries gbOpen TUR ADM1 (TR-34, shapeID 25984515B18786507826220).
+Kaynak: OpenStreetMap, temsil yılı 2021, geoBoundaries API metadata boundaryID TUR-ADM1-25984515.
+Lisans metadata: Creative Commons Attribution-ShareAlike 2.0.
+https://creativecommons.org/licenses/by-sa/2.0/
+https://www.openstreetmap.org/copyright
+https://www.geoboundaries.org/api/current/gbOpen/TUR/ADM1/
+Tam ülke veri kümesinden yalnızca İstanbul MultiPolygon geometrisi alınmıştır; koordinatlar sadeleştirilmemiştir.
+Sağlayıcının metadata lisansı doğrultusunda istanbul.geojson dosyası aynı lisansla dağıtılmaktadır. Resmî/yasal sınır garantisi verilmez.
