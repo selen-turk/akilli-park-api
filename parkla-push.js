@@ -84,24 +84,24 @@ async function drain(pool,messaging,ready){
 function register({app,pool,ready,auth,cron,messaging,firebaseReady,finalParkla}){
  const handle=fn=>async(req,res)=>{try{await ready();await fn(req,res);}catch(e){finalParkla.reply(res,e);}};
  const fail=finalParkla.problem;
- const defaults={bildirimler_acik:true,yakin_park_acik:false,mesafe_metre:1000};
+ const defaults={bildirimler_acik:true,yakin_park_acik:false,dogrulama_acik:false,mesafe_metre:1000};
  app.get('/api/bildirimler/tercihler',auth,handle(async(req,res)=>{
-  const row=(await pool.query('SELECT bildirimler_acik,yakin_park_acik,mesafe_metre FROM parkla_push_tercih WHERE kullanici_id=$1',[req.kullanici.id])).rows[0];
+  const row=(await pool.query('SELECT bildirimler_acik,yakin_park_acik,dogrulama_acik,mesafe_metre FROM parkla_push_tercih WHERE kullanici_id=$1',[req.kullanici.id])).rows[0];
   res.json(row||defaults);
  }));
  app.put('/api/bildirimler/tercihler',auth,handle(async(req,res)=>{
-  const b=req.body||{}, {bildirimler_acik,yakin_park_acik,mesafe_metre}=b;
-  if(typeof bildirimler_acik!=='boolean'||typeof yakin_park_acik!=='boolean'||!Number.isInteger(mesafe_metre)||mesafe_metre<100||mesafe_metre>5000)
+  const b=req.body||{}, {bildirimler_acik,yakin_park_acik,mesafe_metre,dogrulama_acik}=b;
+  if((dogrulama_acik!==undefined&&typeof dogrulama_acik!=='boolean')||typeof bildirimler_acik!=='boolean'||typeof yakin_park_acik!=='boolean'||!Number.isInteger(mesafe_metre)||mesafe_metre<100||mesafe_metre>5000)
    throw fail(400,'TERCIH_GECERSIZ','Bildirim tercihleri boolean, mesafe 100-5000 metre olmalı.');
   const c=await pool.connect();
   try{
    await c.query('BEGIN');
-   const row=(await c.query(`INSERT INTO parkla_push_tercih(kullanici_id,bildirimler_acik,yakin_park_acik,mesafe_metre)
-    VALUES($1,$2,$3,$4) ON CONFLICT(kullanici_id) DO UPDATE SET
-    bildirimler_acik=EXCLUDED.bildirimler_acik,yakin_park_acik=EXCLUDED.yakin_park_acik,mesafe_metre=EXCLUDED.mesafe_metre
-    RETURNING bildirimler_acik,yakin_park_acik,mesafe_metre`,
-    [req.kullanici.id,bildirimler_acik,yakin_park_acik,mesafe_metre])).rows[0];
-   if(!bildirimler_acik||!yakin_park_acik)await c.query('DELETE FROM parkla_push_konum WHERE kullanici_id=$1',[req.kullanici.id]);
+   const row=(await c.query(`INSERT INTO parkla_push_tercih(kullanici_id,bildirimler_acik,yakin_park_acik,mesafe_metre,dogrulama_acik)
+    VALUES($1,$2,$3,$4,COALESCE($5::boolean,false)) ON CONFLICT(kullanici_id) DO UPDATE SET
+    bildirimler_acik=EXCLUDED.bildirimler_acik,yakin_park_acik=EXCLUDED.yakin_park_acik,mesafe_metre=EXCLUDED.mesafe_metre,dogrulama_acik=COALESCE($5::boolean,parkla_push_tercih.dogrulama_acik)
+    RETURNING bildirimler_acik,yakin_park_acik,dogrulama_acik,mesafe_metre`,
+    [req.kullanici.id,bildirimler_acik,yakin_park_acik,mesafe_metre,dogrulama_acik??null])).rows[0];
+   if(!row.bildirimler_acik||(!row.yakin_park_acik&&!row.dogrulama_acik))await c.query('DELETE FROM parkla_push_konum WHERE kullanici_id=$1',[req.kullanici.id]);
    await c.query('COMMIT');res.json(row);
   }catch(e){await c.query('ROLLBACK');throw e;}finally{c.release();}
  }));
@@ -113,7 +113,7 @@ function register({app,pool,ready,auth,cron,messaging,firebaseReady,finalParkla}
   try{
    await c.query('BEGIN');
    const pref=(await c.query('SELECT * FROM parkla_push_tercih WHERE kullanici_id=$1 FOR UPDATE',[req.kullanici.id])).rows[0];
-   if(!pref?.bildirimler_acik||!pref.yakin_park_acik)throw fail(409,'BILDIRIM_KAPALI','Yakındaki park bildirimlerini etkinleştirin.');
+   if(!pref?.bildirimler_acik||(!pref.yakin_park_acik&&!pref.dogrulama_acik))throw fail(409,'BILDIRIM_KAPALI','Yakındaki park veya doğrulama bildirimlerini etkinleştirin.');
    const device=(await c.query('SELECT id FROM kullanici_cihaz_tokenlari WHERE kullanici_id=$1 AND fcm_token=$2 AND aktif=true FOR UPDATE',[req.kullanici.id,token])).rows[0];
    if(!device)throw fail(404,'CIHAZ_YOK','Cihazı önce kaydedin.');
    await c.query(`INSERT INTO parkla_push_konum(cihaz_id,kullanici_id,konum,guncelleme) VALUES($1,$2,ST_SetSRID(ST_MakePoint($3,$4),4326)::geography,$5::timestamptz)

@@ -43,7 +43,7 @@ function fresh(body, now = Date.now()) {
     if (!(body.is_mocked === false || body.is_mocked === 'false')) {
         throw problem(403, 'SAHTE_KONUM', 'Sahte veya doğrulanmamış konum kabul edilmez.');
     }
-    return point(body);
+    return {...point(body),accuracy};
 }
 
 function imageInfo(buf) {
@@ -196,6 +196,7 @@ async function migrate(pool) {
         await c.query('BEGIN');
         await c.query('SELECT pg_advisory_xact_lock(7130617)');
         await c.query(ddl);
+        await c.query("ALTER TABLE park_noktalari ADD COLUMN IF NOT EXISTS parkla_fiziksel_id bigint, ADD COLUMN IF NOT EXISTS parkla_gps_accuracy double precision");
         await c.query(`INSERT INTO parkla_il_siniri(id,geom) VALUES(34,ST_Multi(ST_CollectionExtract(ST_MakeValid(ST_SetSRID(ST_GeomFromGeoJSON($1),4326)),3))) ON CONFLICT(id) DO NOTHING`, [JSON.stringify(boundary)]);
         await c.query(`INSERT INTO parkla_bildirimler(kullanici_id,park_id,islem,durum,accepted_at,legacy_key)
             SELECT p.bildiren_kullanici_id,p.id,'eski_kayit',COALESCE(p.durum,'bilinmiyor'),p.olusturulma_tarihi,'legacy:'||p.id

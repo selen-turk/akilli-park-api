@@ -16,6 +16,7 @@ const { initializeApp, cert, getApps } = require('firebase-admin/app');
 const { getMessaging } = require('firebase-admin/messaging');
 const finalParkla = require('./parkla-final');
 const parklaPush = require('./parkla-push');
+const parklaVerify = require('./parkla-verify');
 
 let firebaseHazir = false;
 
@@ -272,6 +273,7 @@ async function veritabaniHazirla() {
     await pool.query("ALTER TABLE kullanicilar ADD COLUMN IF NOT EXISTS parkla_firebase_uid text; CREATE UNIQUE INDEX IF NOT EXISTS idx_parkla_firebase_uid ON kullanicilar(parkla_firebase_uid) WHERE parkla_firebase_uid IS NOT NULL;");
     await finalParkla.migrate(pool);
     await parklaPush.migrate(pool);
+    await parklaVerify.migrate(pool);
 }
 
 function dbHazirBekle() {
@@ -946,40 +948,49 @@ async function rozetKontrolEtVeOdulVer(client, kullaniciId) {
     };
 }
 
-async function parkXpSon24SaatVarMi(client, kullaniciId, park) {
-    const sonuc = await client.query(
-        `SELECT 1
-         FROM park_noktalari p
-         WHERE ST_DWithin(
-             p.konum,
-             ST_SetSRID(ST_MakePoint($2,$3),4326)::geography,
-             $4
-         )
-         AND EXISTS (
-             SELECT 1
-             FROM puan_gecmisi h
-             WHERE h.kullanici_id = $1
-               AND h.olusturma_tarihi > NOW() - INTERVAL '24 hours'
-               AND h.kazanilan_puan > 0
-               AND (
-                   strpos(h.aciklama, '[PARK_EKLE_' || p.id::text || ']') > 0
-                   OR strpos(h.aciklama, '[PARK_AI_' || p.id::text || ']') > 0
-                   OR strpos(
-                       h.aciklama,
-                       '[PARK_GUNCELLE_' || p.id::text || '_' || $1::text || ']'
-                   ) > 0
-               )
-         )
-         LIMIT 1`,
-        [
-            kullaniciId,
-            park.boylam,
-            park.enlem,
-            AYNI_NOKTA_YARICAP_METRE
-        ]
-    );
 
-    return sonuc.rows.length > 0;
+function parklaNoktaBelirsiz(id) {
+    return parkKayitHatasi(409,'Park noktalari ayirt edilemiyor. GPS konumunu yeniden olcun; ayni noktaysa mevcut park_id ile deneyin.','GPS_ESLESME_BELIRSIZ',id);
+}
+function parklaDogruluk(n) {
+    return Number.isFinite(Number(n)) && Number(n)>0 && Number(n)<=50 ? Number(n) : 50;
+}
+function parklaMesafeKarari(d,a,b) {
+    const belirsizlik=parklaDogruluk(a)+parklaDogruluk(b);
+    if(!Number.isFinite(Number(d)) || d==null) return 'belirsiz';
+    if(Number(d)+belirsizlik<=2) return 'ayni';
+    if(Number(d)>2+belirsizlik) return 'farkli';
+    return 'belirsiz';
+}
+async function parklaNoktaBul(db,p,parkId) {
+    const q=await db.query(
+        "SELECT id,bildiren_kullanici_id,durum,enlem,boylam,guncellenme_tarihi,olusturulma_tarihi,parkla_gps_accuracy,COALESCE(parkla_fiziksel_id,id) AS fiziksel_id, ST_Distance(konum,ST_SetSRID(ST_MakePoint($1,$2),4326)::geography) AS mesafe, (durum IN ('bos','dolu') AND COALESCE(guncellenme_tarihi,olusturulma_tarihi)>now()-interval '15 minutes') AS aktif FROM park_noktalari WHERE (id::text=$3 OR COALESCE(guncellenme_tarihi,olusturulma_tarihi)>now()-interval '24 hours') AND ST_DWithin(konum,ST_SetSRID(ST_MakePoint($1,$2),4326)::geography,102) ORDER BY mesafe,id",
+        [p.lng,p.lat,parkId||'']);
+    let eslesen=null;
+    if(parkId) {
+        eslesen=q.rows.find(x=>String(x.id)===String(parkId));
+        if(!eslesen||Number(eslesen.mesafe)>6) throw parklaNoktaBelirsiz(parkId);
+    } else {
+        const roots=new Map();
+        for(const row of q.rows)if(!roots.has(String(row.fiziksel_id)))roots.set(String(row.fiziksel_id),row);
+        const olasi=[...roots.values()].filter(x=>parklaMesafeKarari(x.mesafe,p.accuracy,x.parkla_gps_accuracy)!=='farkli');
+        if(olasi.length>1)throw parklaNoktaBelirsiz(null);
+        if(olasi.length===1) {
+            if(parklaMesafeKarari(olasi[0].mesafe,p.accuracy,olasi[0].parkla_gps_accuracy)!=='ayni')throw parklaNoktaBelirsiz(olasi[0].id);
+            eslesen=olasi[0];
+        }
+    }
+    const hedefPark=eslesen ? q.rows.find(x=>String(x.fiziksel_id)===String(eslesen.fiziksel_id)&&x.aktif)||null : null;
+    return {eslesen,hedefPark};
+}
+async function parkXpSon24SaatVarMi(client,kullaniciId,park) {
+    const q=await client.query(
+        "SELECT p.id,COALESCE(p.parkla_fiziksel_id,p.id) AS fiziksel_id,p.parkla_gps_accuracy,ST_Distance(p.konum,ST_SetSRID(ST_MakePoint($2,$3),4326)::geography) AS mesafe FROM park_noktalari p WHERE (COALESCE(p.parkla_fiziksel_id,p.id)=$4 OR ST_DWithin(p.konum,ST_SetSRID(ST_MakePoint($2,$3),4326)::geography,102)) AND EXISTS (SELECT 1 FROM puan_gecmisi h WHERE h.kullanici_id=$1 AND h.olusturma_tarihi>clock_timestamp()-interval '24 hours' AND h.kazanilan_puan>0 AND (strpos(h.aciklama,'[PARK_EKLE_'||p.id::text||']')>0 OR strpos(h.aciklama,'[PARK_AI_'||p.id::text||']')>0 OR strpos(h.aciklama,'[PARK_GUNCELLE_'||p.id::text||'_'||$1::text||']')>0 OR strpos(h.aciklama,'[PARK_DOGRULAMA_'||p.id::text||'_'||$1::text||']')>0))",
+        [kullaniciId,park.boylam,park.enlem,park.parkla_fiziksel_id||park.id]);
+    if(q.rows.some(x=>String(x.fiziksel_id)===String(park.parkla_fiziksel_id||park.id)))return true;
+    if(q.rows.some(x=>parklaMesafeKarari(x.mesafe,park.parkla_gps_accuracy,x.parkla_gps_accuracy)==='ayni'))return true;
+    for(const x of q.rows)if(parklaMesafeKarari(x.mesafe,park.parkla_gps_accuracy,x.parkla_gps_accuracy)==='belirsiz')throw parklaNoktaBelirsiz(x.id);
+    return false;
 }
 
 async function islemOdulVeGorevIsle(kullaniciId, puanIslemleri = [], gorevOlaylari = [], parkKonumu = null, hariciClient = null) {
@@ -1201,6 +1212,7 @@ async function kullaniciKazanimlariGetir(kullaniciId) {
 
 const finalRoutes = finalParkla.register({ app, pool, ready: dbHazirBekle, auth: tokenDogrula, limit: hassasIslemLimit, axios, cron, firebaseReady: () => firebaseHazir });
 const pushRoutes = parklaPush.register({app,pool,ready:dbHazirBekle,auth:tokenDogrula,cron,messaging:getMessaging,firebaseReady:()=>firebaseHazir,finalParkla});
+const verifyRoutes = parklaVerify.register({app,pool,ready:dbHazirBekle,auth:tokenDogrula,cron,messaging:getMessaging,firebaseReady:()=>firebaseHazir,finalParkla});
 
 app.get('/', (req, res) => {
     res.json({
@@ -1987,7 +1999,7 @@ async function parkNoktasiKaydet({
     guvenSkoru,
     aiOnayli,
     bildirilenDurum,
-    parkIdMetin, cekim
+    parkIdMetin, cekim, dogrulamaId = null
 }) {
     const client = await pool.connect();
 
@@ -1998,59 +2010,20 @@ async function parkNoktasiKaydet({
         if (!aiOnayli) throw finalParkla.problem(400, 'AI_ONAY_GEREKLI', 'AI onayı zorunlu.');
         await finalParkla.beginCapture(client,kullaniciId,cekim);
 
-        if (parkIdMetin) {
-            const id = await client.query(
-                `SELECT id,
-                    ST_DWithin(
-                        konum,
-                        ST_SetSRID(ST_MakePoint($1, $2), 4326)::geography,
-                        $4
-                    ) AS ayni_nokta
-                 FROM park_noktalari
-                 WHERE id = $3`,
-                [kayitBoylam, kayitEnlem, parkIdMetin, AYNI_NOKTA_YARICAP_METRE]
-            );
-
-            if (!id.rows.length || !id.rows[0].ayni_nokta) {
-                throw parkKayitHatasi(
-                    400,
-                    'Park ID ve doğrulanmış konum uyuşmuyor.',
-                    'PARK_KONUM_UYUSMAZLIGI',
-                    parkIdMetin
-                );
-            }
+        if(dogrulamaId){
+            const locked=(await client.query("SELECT allowed_vehicles FROM park_noktalari WHERE id=$1 FOR UPDATE",[parkIdMetin])).rows[0];
+            if(!locked)throw finalParkla.problem(410,"ISTEK_SURESI_DOLDU","Park noktasi artik aktif degil.");
+            await parklaVerify.check(client,dogrulamaId,kullaniciId,cekim,parkIdMetin,finalParkla);
+            aracTurleri=locked.allowed_vehicles;
         }
+        const {eslesen,hedefPark}=await parklaNoktaBul(client,cekim.p,parkIdMetin);
+        if(dogrulamaId&&(!hedefPark||String(hedefPark.id)!==String(parkIdMetin)))throw finalParkla.problem(410,"ISTEK_SURESI_DOLDU","Park noktasi artik aktif degil.");
+        const anchor=hedefPark||eslesen;
+        kayitEnlem=anchor?Number(anchor.enlem):cekim.p.lat;
+        kayitBoylam=anchor?Number(anchor.boylam):cekim.p.lng;
+        await finalParkla.inside(client,{lat:kayitEnlem,lng:kayitBoylam});
 
-        const yakin = await client.query(
-            `SELECT id, bildiren_kullanici_id, durum, enlem, boylam
-             FROM park_noktalari
-             WHERE durum IN ('bos', 'dolu')
-               AND COALESCE(guncellenme_tarihi, olusturulma_tarihi)
-                   > NOW() - ($5::INT * INTERVAL '1 minute')
-               AND ST_DWithin(
-                   konum,
-                   ST_SetSRID(ST_MakePoint($1, $2), 4326)::geography,
-                   $3
-               )
-             ORDER BY CASE WHEN id::text = $4 THEN 0 ELSE 1 END,
-                      ST_Distance(
-                          konum,
-                          ST_SetSRID(ST_MakePoint($1, $2), 4326)::geography
-                      ),
-                      COALESCE(guncellenme_tarihi, olusturulma_tarihi) DESC
-             LIMIT 1 FOR UPDATE`,
-            [
-                kayitBoylam,
-                kayitEnlem,
-                AYNI_NOKTA_YARICAP_METRE,
-                parkIdMetin,
-                AKTIF_NOKTA_DAKIKA
-            ]
-        );
-
-        const hedefPark = yakin.rows[0] || null;
-
-        if (hedefPark && hedefPark.durum === bildirilenDurum) {
+        if (!dogrulamaId && hedefPark && hedefPark.durum === bildirilenDurum) {
             throw parkKayitHatasi(
                 409,
                 'Bu park noktası zaten aynı durumda aktif.',
@@ -2144,19 +2117,16 @@ async function parkNoktasiKaydet({
         }
 
         const park = sonuc.rows[0];
-        let odulSonuc;
-        if (hedefPark && String(hedefPark.bildiren_kullanici_id) === String(kullaniciId)) {
-            const k = (await client.query('SELECT toplam_puan, rozet FROM kullanicilar WHERE id=$1 FOR UPDATE',[kullaniciId])).rows[0];
-            if(!k) throw finalParkla.problem(401,'HESAP_YOK','Kullanıcı bulunamadı.');
-            odulSonuc = {eklendi:false,temel_xp:0,gorev_bonus_xp:0,rozet_bonus_xp:0,toplam_kazanilan_xp:0,toplam_puan:k.toplam_puan,aktif_rozet:k.rozet,yeni_rozetler:[],tamamlanan_gorevler:[]};
-        } else {
-            const ops = hedefPark
-                ? [{puan:5,aciklama:`Park noktası durum güncellemesi [PARK_GUNCELLE_${park.id}_${kullaniciId}]`,tekilAnahtar:`PARK_GUNCELLE_${park.id}_${kullaniciId}_${cekim.id}`}]
-                : [{puan:15,aciklama:'Yeni park bildirimi',tekilAnahtar:`PARK_EKLE_${park.id}`},{puan:10,aciklama:'AI doğrulamalı park bildirimi bonusu',tekilAnahtar:`PARK_AI_${park.id}`}];
-            odulSonuc = await islemOdulVeGorevIsle(kullaniciId,ops,hedefPark?['park_guncelle']:['park_ekle','park_ai_onay'],park,client);
-        }
-        await finalParkla.accepted(client,kullaniciId,park,cekim,hedefPark?'durum_guncellendi':'yeni_kayit',odulSonuc.toplam_kazanilan_xp);
-        await parklaPush.enqueue(client,park,kullaniciId);
+        park.parkla_fiziksel_id=anchor?anchor.fiziksel_id:park.id;
+        park.parkla_gps_accuracy=anchor?anchor.parkla_gps_accuracy:cekim.p.accuracy;
+        if(!hedefPark)await client.query('UPDATE park_noktalari SET parkla_fiziksel_id=$2,parkla_gps_accuracy=$3 WHERE id=$1',[park.id,park.parkla_fiziksel_id,park.parkla_gps_accuracy]);
+        const ops=dogrulamaId ? [{puan:10,aciklama:"Park dogrulamasi [PARK_DOGRULAMA_"+park.id+"_"+kullaniciId+"]",tekilAnahtar:"DOGRULAMA_ISTEK_"+dogrulamaId}] : hedefPark
+            ? [{puan:25,aciklama:'Park konumu guncellemesi [PARK_GUNCELLE_'+park.id+'_'+kullaniciId+']',tekilAnahtar:'PARK_GUNCELLE_'+park.id+'_'+kullaniciId+'_'+cekim.id}]
+            : [{puan:15,aciklama:'Yeni park bildirimi',tekilAnahtar:'PARK_EKLE_'+park.id},{puan:10,aciklama:'AI dogrulamali park bildirimi bonusu',tekilAnahtar:'PARK_AI_'+park.id}];
+        const odulSonuc=await islemOdulVeGorevIsle(kullaniciId,ops,dogrulamaId?[]:hedefPark?['park_guncelle']:['park_ekle','park_ai_onay'],park,client);
+        await finalParkla.accepted(client,kullaniciId,park,cekim,dogrulamaId?'dogrulama':hedefPark?'durum_guncellendi':'yeni_kayit',odulSonuc.toplam_kazanilan_xp);
+        if(dogrulamaId)await parklaVerify.complete(client,dogrulamaId,kullaniciId,park);
+        else await parklaPush.enqueue(client,park,kullaniciId);
         await client.query('COMMIT');
         void pushRoutes.run();
         const v=odulSonuc.bildirimVerisi;
@@ -2218,66 +2188,21 @@ app.post('/api/park/ekle', tokenDogrula, upload.single('fotograf'), async (req, 
         await finalParkla.appCheck(req);
         const cekim = await finalParkla.captureData(pool,req);
 
+        const dogrulamaId = req.body.dogrulama_id === undefined ? null : req.body.dogrulama_id;
+        if(dogrulamaId!==null && (typeof dogrulamaId!=="string" || !dogrulamaId || !["bos","dolu","empty","occupied"].includes(durum)))throw finalParkla.problem(400,"DOGRULAMA_GECERSIZ","Dogrulama ID ve park durumu gerekli.");
         const bildirilenDurum = (durum === 'dolu' || durum === 'occupied') ? 'dolu' : 'bos';
         const beklenenAiDurumu = bildirilenDurum === 'dolu' ? 'occupied' : 'empty';
 
         // ---- Park noktası bazlı tekrar / durum geçişi kontrolü ----
-        let hedefPark = null;
         const parkIdMetin = park_id !== undefined && park_id !== null ? String(park_id).trim() : '';
-
-        if (parkIdMetin !== '') {
-            if (!/^\d+$/.test(parkIdMetin)) {
-                geciciDosyaSil(req.file?.path);
-                return res.status(400).json({ hata: 'Geçersiz park_id formatı.' });
-            }
-            const parkIdNum = parseInt(parkIdMetin, 10);
-            const idSorgu = await pool.query(
-                `SELECT id, bildiren_kullanici_id, durum, ai_onayli_mi, guncel_guven_skoru,
-                        olusturulma_tarihi, guncellenme_tarihi,
-                        ROUND(ST_Distance(konum, ST_SetSRID(ST_MakePoint($1, $2), 4326)::geography))::INT AS mesafe_metre,
-                        ST_DWithin(konum, ST_SetSRID(ST_MakePoint($1, $2), 4326)::geography, $4) AS ayni_nokta
-                 FROM park_noktalari
-                 WHERE id = $3`,
-                [parsedBoylam, parsedEnlem, parkIdNum, AYNI_NOKTA_YARICAP_METRE]
-            );
-            if (idSorgu.rows.length === 0) {
-                geciciDosyaSil(req.file?.path);
-                return res.status(404).json({ hata: 'Belirtilen park noktası bulunamadı.' });
-            }
-            const bulunan = idSorgu.rows[0];
-            if (!bulunan.ayni_nokta) {
-                geciciDosyaSil(req.file?.path);
-                return res.status(400).json({
-                    hata: 'Seçilen park noktası 6 metre dışında. Yeni nokta için park_id göndermeyin.'
-                });
-            }
-            const sonHareket = bulunan.guncellenme_tarihi || bulunan.olusturulma_tarihi;
-            const gecenDk = (Date.now() - new Date(sonHareket).getTime()) / 60000;
-            if (['bos', 'dolu'].includes(bulunan.durum) && gecenDk < AKTIF_NOKTA_DAKIKA) {
-                hedefPark = bulunan;
-            }
-        }
-        if (!hedefPark) {
-            const yakinNoktaSorgu = await pool.query(
-                `SELECT id, bildiren_kullanici_id, durum, ai_onayli_mi, guncel_guven_skoru,
-                        olusturulma_tarihi, guncellenme_tarihi,
-                        ROUND(ST_Distance(konum, ST_SetSRID(ST_MakePoint($1, $2), 4326)::geography))::INT AS mesafe_metre
-                 FROM park_noktalari
-                 WHERE durum IN ('bos', 'dolu')
-                   AND COALESCE(guncellenme_tarihi, olusturulma_tarihi) > NOW() - ($4::INT * INTERVAL '1 minute')
-                   AND ST_DWithin(konum, ST_SetSRID(ST_MakePoint($1, $2), 4326)::geography, $3)
-                 ORDER BY mesafe_metre ASC, COALESCE(guncellenme_tarihi, olusturulma_tarihi) DESC
-                 LIMIT 1`,
-                [parsedBoylam, parsedEnlem, AYNI_NOKTA_YARICAP_METRE, AKTIF_NOKTA_DAKIKA]
-            );
-            if (yakinNoktaSorgu.rows.length > 0) {
-                hedefPark = yakinNoktaSorgu.rows[0];
-            }
-        }
+        if(parkIdMetin && !/^\d+$/.test(parkIdMetin))throw finalParkla.problem(400,'PARK_ID_GECERSIZ','Gecersiz park_id.');
+        if(dogrulamaId)await parklaVerify.check(pool,dogrulamaId,kullaniciId,cekim,parkIdMetin,finalParkla);
+        let {hedefPark}=await parklaNoktaBul(pool,cekim.p,parkIdMetin);
+        if(dogrulamaId&&(!hedefPark||String(hedefPark.id)!==String(parkIdMetin)))throw finalParkla.problem(410,"ISTEK_SURESI_DOLDU","Park noktasi artik aktif degil.");
 
         const durumDegisikligiMi = Boolean(hedefPark && hedefPark.durum !== bildirilenDurum);
 
-        if (hedefPark && !durumDegisikligiMi) {
+        if (!dogrulamaId && hedefPark && !durumDegisikligiMi) {
             geciciDosyaSil(req.file?.path);
             const ayniKullaniciMi = Number(hedefPark.bildiren_kullanici_id) === Number(kullaniciId);
             const sonHareket = hedefPark.guncellenme_tarihi || hedefPark.olusturulma_tarihi;
@@ -2453,10 +2378,14 @@ app.post('/api/park/ekle', tokenDogrula, upload.single('fotograf'), async (req, 
 
         const kayitSonucu = await parkNoktasiKaydet({
             kullaniciId, kayitBoylam, kayitEnlem, fotograf_url,
-            aracTurleri, guvenSkoru, aiOnayli, bildirilenDurum, parkIdMetin, cekim
+            aracTurleri, guvenSkoru, aiOnayli, bildirilenDurum, parkIdMetin, cekim, dogrulamaId
         });
 
         hedefPark = kayitSonucu.hedefPark;
+        if(dogrulamaId){
+            const o=kayitSonucu.odulSonuc;
+            return res.status(200).json({islem:"dogrulama",dogrulama_id:dogrulamaId,yeni_durum:bildirilenDurum,temel_xp:o.temel_xp,kazanilan_xp:o.toplam_kazanilan_xp,gorev_bonus_xp:o.gorev_bonus_xp,rozet_bonus_xp:o.rozet_bonus_xp,toplam_puan:o.toplam_puan,park_xp_siniri:Boolean(o.park_xp_siniri),park_noktasi:parkGuncellikBilgisi(kayitSonucu.park),mesaj:o.park_xp_siniri?"Park dogrulandi; son 24 saatte XP kazandiniz.":"Park dogrulandi ve +10 XP kazandiniz."});
+        }
 
         if (hedefPark) {
             const guncelPark = kayitSonucu.park;
@@ -2477,11 +2406,11 @@ app.post('/api/park/ekle', tokenDogrula, upload.single('fotograf'), async (req, 
             }
             const odulSonuc = kayitSonucu.odulSonuc;
             let mesaj = `Park noktası ${bildirilenDurum} olarak doğrulandı ve güncellendi.`;
-            if (!ayniKullaniciMi) {
+            {
                 if (odulSonuc.park_xp_siniri) {
                     mesaj = 'Park durumu doğrulandı ve süre yenilendi. Bu konum için son 24 saatte XP kazandınız.';
                 } else if (odulSonuc.eklendi) {
-                    mesaj = `Park noktası ${bildirilenDurum} olarak doğrulandı, güncellendi ve +5 XP${bonusMesajiOlustur(odulSonuc)} kazandınız!`;
+                    mesaj = `Park noktası ${bildirilenDurum} olarak doğrulandı, güncellendi ve +25 XP${bonusMesajiOlustur(odulSonuc)} kazandınız!`;
                 } else {
                     mesaj = `Park noktası ${bildirilenDurum} olarak doğrulandı ve güncellendi. (Bu nokta için güncelleme XP'si daha önce alındı.)`;
                 }
