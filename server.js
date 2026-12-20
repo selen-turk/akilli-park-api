@@ -2843,26 +2843,142 @@ function isparkAracBilgisi(row) {
     };
 }
 
-app.get('/api/otoparklar/ispark', finalRoutes.gps(), async (req, res) => {
+
+let parklaIsparkRetryAt = 0;
+let parklaIsparkSavedAt = 0;
+
+function parklaIsparkMap(p) {
+    return {
+        ispark_id: Number(p.parkID),
+        otopark_adi: p.parkName,
+        ilce: p.district,
+        enlem: parseFloat(p.lat),
+        boylam: parseFloat(p.lng),
+        kapasite: p.capacity,
+        bos_kapasite: p.emptyCapacity
+    };
+}
+
+async function parklaIsparkSave(data) {
+    const now = Date.now();
+    if(now - parklaIsparkSavedAt < 60000) return;
+
+    const rows = data.map(parklaIsparkMap).filter(p =>
+        Number.isSafeInteger(p.ispark_id) &&
+        p.ispark_id > 0 &&
+        p.otopark_adi &&
+        Number.isFinite(p.enlem) &&
+        Number.isFinite(p.boylam) &&
+        Math.abs(p.enlem) <= 90 &&
+        Math.abs(p.boylam) <= 180
+    ).map(p => ({...p, bos_kapasite:null}));
+
+    if(!rows.length) return;
+    parklaIsparkSavedAt = now;
+
     try {
-        const ids = isparkAracFiltresi(req);
-        if (ids === false) return res.status(400).json({hata:'Gecersiz arac tipi.'});
-        const response = await axios.get('https://api.ibb.gov.tr/ispark/Park', { timeout: 10000 });
-        const otoparklar = response.data.filter(park => !ids || ids.includes(String(park.parkID))).slice(0, 30).map(park => ({
-            ispark_id: park.parkID,
-            otopark_adi: park.parkName,
-            enlem: parseFloat(park.lat),
-            boylam: parseFloat(park.lng),
-            kapasite: park.capacity,
-            bos_kapasite: park.emptyCapacity,
-            ilce: park.district
-        }));
-        res.json(otoparklar.map(isparkAracBilgisi));
-    } catch (err) {
-        hataKaydet('ISPARK_LISTE', err);
-        res.status(500).json({ hata: 'İSPARK verileri alınamadı.', detay: err.message });
+        await pool.query(
+            "CREATE TABLE IF NOT EXISTS parkla_ispark_liste_yedek (id INTEGER PRIMARY KEY,kayitlar JSONB NOT NULL,alinma_tarihi TIMESTAMPTZ NOT NULL)"
+        );
+
+        await pool.query(
+            "INSERT INTO parkla_ispark_liste_yedek (id,kayitlar,alinma_tarihi) VALUES (1,$1::jsonb,$2) ON CONFLICT (id) DO UPDATE SET kayitlar=EXCLUDED.kayitlar,alinma_tarihi=EXCLUDED.alinma_tarihi WHERE parkla_ispark_liste_yedek.alinma_tarihi <= EXCLUDED.alinma_tarihi",
+            [JSON.stringify(rows),new Date(now)]
+        );
+    } catch(e) {
+        parklaIsparkSavedAt = 0;
+        hataKaydet('ISPARK_YEDEK_YAZMA',e);
+    }
+}
+
+app.get('/api/otoparklar/ispark', finalRoutes.gps(), async (req,res) => {
+    const ids = isparkAracFiltresi(req);
+
+    if(ids === false)
+        return res.status(400).json({hata:'Gecersiz arac tipi.'});
+
+    res.set('Cache-Control','no-store');
+
+    if(Date.now() >= parklaIsparkRetryAt) {
+        try {
+            const response = await axios.get(
+                'https://api.ibb.gov.tr/ispark/Park',
+                {timeout:4000}
+            );
+
+            if(!Array.isArray(response.data) || !response.data.length)
+                throw new Error('Gecersiz ISPARK yaniti');
+
+            const now = new Date().toISOString();
+
+            const rows = response.data
+                .filter(p => !ids || ids.includes(String(p.parkID)))
+                .slice(0,30)
+                .map(parklaIsparkMap);
+
+            parklaIsparkRetryAt = 0;
+
+            parklaIsparkSave(response.data)
+                .catch(e => hataKaydet('ISPARK_YEDEK_YAZMA',e));
+
+            return res.json(rows.map(p => {
+                const known = p.bos_kapasite != null &&
+                    p.bos_kapasite !== '' &&
+                    Number.isFinite(Number(p.bos_kapasite)) &&
+                    Number(p.bos_kapasite) >= 0;
+
+                return isparkAracBilgisi({
+                    ...p,
+                    bos_kapasite: known ? p.bos_kapasite : null,
+                    data_source:'live',
+                    is_stale:false,
+                    last_updated_at:now,
+                    availability_known:known
+                });
+            }));
+
+        } catch(e) {
+            parklaIsparkRetryAt = Date.now() + 60000;
+            hataKaydet('ISPARK_LISTE',e);
+        }
+    }
+
+    try {
+        const {rows} = await pool.query(
+            'SELECT kayitlar,alinma_tarihi FROM parkla_ispark_liste_yedek WHERE id=1'
+        );
+
+        if(!rows.length ||
+           !Array.isArray(rows[0].kayitlar) ||
+           !rows[0].kayitlar.length)
+            return res.status(503).json({
+                hata:'ISPARK verileri gecici olarak alinamiyor.'
+            });
+
+        const result = rows[0].kayitlar
+            .filter(p => !ids || ids.includes(String(p.ispark_id)))
+            .slice(0,30)
+            .map(p => isparkAracBilgisi({
+                ...p,
+                ispark_id:Number(p.ispark_id),
+                bos_kapasite:null,
+                data_source:'cache',
+                is_stale:true,
+                last_updated_at:rows[0].alinma_tarihi,
+                availability_known:false
+            }));
+
+        console.log('ISPARK_YEDEK_OKUMA',result.length);
+        return res.json(result);
+
+    } catch(e) {
+        hataKaydet('ISPARK_YEDEK_OKUMA',e);
+        return res.status(503).json({
+            hata:'ISPARK verileri gecici olarak alinamiyor.'
+        });
     }
 });
+
 
 // ================= FAVORİ OTOPARKLAR =================
 
@@ -3144,6 +3260,7 @@ cron.schedule('0 * * * *', async () => {
     console.log('İSPARK verileri güncelleniyor...');
     try {
         const response = await axios.get('https://api.ibb.gov.tr/ispark/Park', { timeout: 15000 });
+        await parklaIsparkSave(response.data);
         for (const park of response.data) {
             await pool.query(
                 `INSERT INTO otoparklar (ispark_id, otopark_adi, ilce, kapasite, bos_kapasite, konum, guncellenme_tarihi)
