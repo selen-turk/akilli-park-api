@@ -269,6 +269,7 @@ async function veritabaniHazirla() {
             [g.kod, g.baslik, g.aciklama, g.donem, g.olay_tipi, g.hedef_sayi, g.odul_xp, g.ek_odul, g.sira]
         );
     }
+    await pool.query("ALTER TABLE kullanicilar ADD COLUMN IF NOT EXISTS parkla_firebase_uid text; CREATE UNIQUE INDEX IF NOT EXISTS idx_parkla_firebase_uid ON kullanicilar(parkla_firebase_uid) WHERE parkla_firebase_uid IS NOT NULL;");
     await finalParkla.migrate(pool);
     await parklaPush.migrate(pool);
 }
@@ -1322,92 +1323,148 @@ app.post('/api/auth/giris', hassasIslemLimit, async (req, res) => {
 });
 
 // Sadece Google ile Giriş (Apple ve Facebook kapalı)
+
 app.post('/api/auth/oauth', hassasIslemLimit, async (req, res) => {
+    let c;
     try {
-        const { provider, id_token, access_token, ad_soyad, profil_fotografi_url, kvkk_surum } = req.body;
-        const saglayici = String(provider || '').toLowerCase();
+        const { provider, firebase_id_token, mevcut_sifre, kvkk_surum, kvkk_onay } = req.body || {};
 
-        if (saglayici !== 'google') {
-            return res.status(400).json({ hata: 'Şu an sadece Google ile giriş desteklenmektedir.' });
+        if (provider !== 'google' || typeof firebase_id_token !== 'string' || !firebase_id_token || firebase_id_token.length > 16384) {
+            return res.status(400).json({kod:'GOOGLE_TOKEN_GEREKLI', hata:'Google girisinden alinan Firebase ID tokeni gerekli.'});
         }
 
-        if (!id_token && !access_token) {
-            return res.status(400).json({ hata: 'Google doğrulama tokenı gerekli.' });
+        if (!firebaseHazir) {
+            return res.status(503).json({hata:'Firebase hazir degil.'});
         }
 
-        const googleUrl = id_token
-            ? `https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(id_token)}`
-            : `https://www.googleapis.com/oauth2/v3/userinfo?access_token=${encodeURIComponent(access_token)}`;
+        let claims;
 
-        const googleYanit = await axios.get(googleUrl, { timeout: 8000 });
-        if (!googleYanit.data?.email || ![true,'true'].includes(googleYanit.data.email_verified ?? googleYanit.data.verified_email)) {
-            return res.status(401).json({ hata: 'Google hesabı doğrulanamadı.' });
+        try {
+            claims = await require('firebase-admin/auth').getAuth().verifyIdToken(firebase_id_token, true);
+        } catch (e) {
+            console.error('GOOGLE_TOKEN', e.code || e.name);
+            return res.status(401).json({kod:'GOOGLE_TOKEN_GECERSIZ', hata:'Google oturumu dogrulanamadi.'});
         }
 
-        if (id_token && process.env.GOOGLE_CLIENT_ID && googleYanit.data.aud !== process.env.GOOGLE_CLIENT_ID) {
-            return res.status(401).json({ hata: 'Google token istemci kimliği uyuşmuyor.' });
+        if (claims.aud !== 'parkla-6aba3' || claims.firebase?.sign_in_provider !== 'google.com' || claims.email_verified !== true || !claims.uid || typeof claims.email !== 'string') {
+            return res.status(403).json({hata:'Dogrulanmis Google hesabi gerekli.'});
         }
 
-        const dogrulanmisEmail = googleYanit.data.email.toLowerCase();
-        const dogrulanmisAd = googleYanit.data.name || ad_soyad || dogrulanmisEmail.split('@')[0];
-        const dogrulanmisFoto = googleYanit.data.picture || profil_fotografi_url || null;
+        const email = claims.email.trim().toLowerCase();
 
-        let kullaniciSorgu = await pool.query('SELECT * FROM kullanicilar WHERE email = $1', [dogrulanmisEmail]);
-        let kullanici;
+        await dbHazirBekle();
 
-        if (kullaniciSorgu.rows.length === 0) {
-            const rastgeleHash = await bcrypt.hash(crypto.randomUUID(), 10);
-            const yeniKayit = await pool.query(
-                `INSERT INTO kullanicilar 
-                 (ad_soyad, email, sifre_hash, profil_fotografi_url, eposta_dogrulandi, kvkk_onay_tarihi, kvkk_surum)
-                 VALUES ($1, $2, $3, $4, TRUE, CURRENT_TIMESTAMP, $5)
-                 RETURNING *`,
-                [
-                    dogrulanmisAd,
-                    dogrulanmisEmail,
-                    rastgeleHash,
-                    dogrulanmisFoto,
-                    kvkk_surum || 'v1.0'
-                ]
-            );
-            kullanici = yeniKayit.rows[0];
-        } else {
-            kullanici = kullaniciSorgu.rows[0];
-            if (!kullanici.eposta_dogrulandi || (!kullanici.profil_fotografi_url && dogrulanmisFoto)) {
-                const guncellenen = await pool.query(
-                    `UPDATE kullanicilar 
-                     SET eposta_dogrulandi = TRUE,
-                         profil_fotografi_url = COALESCE(profil_fotografi_url, $1)
-                     WHERE id = $2 RETURNING *`,
-                    [dogrulanmisFoto, kullanici.id]
-                );
-                kullanici = guncellenen.rows[0];
+        c = await pool.connect();
+
+        await c.query('BEGIN');
+        await c.query('SELECT pg_advisory_xact_lock(7130622)');
+
+        let k = (
+            await c.query(
+                'SELECT * FROM kullanicilar WHERE parkla_firebase_uid=$1 FOR UPDATE',
+                [claims.uid]
+            )
+        ).rows[0];
+
+        if (!k) {
+            k = (
+                await c.query(
+                    'SELECT * FROM kullanicilar WHERE email=$1 FOR UPDATE',
+                    [email]
+                )
+            ).rows[0];
+
+            if (k) {
+                if (k.parkla_firebase_uid) {
+                    throw finalParkla.problem(409,'GOOGLE_HESAP_BAGLI','Bu hesap baska bir Google hesabina bagli.');
+                }
+
+                if (!k.eposta_dogrulandi || typeof mevcut_sifre !== 'string' || !mevcut_sifre) {
+                    throw finalParkla.problem(409,'HESAP_BAGLAMA_GEREKLI','Mevcut PARKLA hesabinizi dogrulayip sifrenizle baglayin.');
+                }
+
+                if (!(await bcrypt.compare(mevcut_sifre,k.sifre_hash))) {
+                    throw finalParkla.problem(401,'HESAP_SIFRE_HATALI','PARKLA sifresi yanlis.');
+                }
+
+                k = (
+                    await c.query(
+                        'UPDATE kullanicilar SET parkla_firebase_uid=$1 WHERE id=$2 RETURNING *',
+                        [claims.uid,k.id]
+                    )
+                ).rows[0];
+
+            } else {
+                if (kvkk_onay !== true || typeof kvkk_surum !== 'string' || !kvkk_surum.trim() || kvkk_surum.length > 32) {
+                    throw finalParkla.problem(400,'KVKK_ONAY_GEREKLI','Yeni kayit icin KVKK onayi gerekli.');
+                }
+
+                const hash = await bcrypt.hash(crypto.randomUUID(),10);
+
+                k = (
+                    await c.query(
+                        'INSERT INTO kullanicilar (ad_soyad,email,sifre_hash,profil_fotografi_url,eposta_dogrulandi,kvkk_onay_tarihi,kvkk_surum,parkla_firebase_uid) VALUES ($1,$2,$3,$4,TRUE,CURRENT_TIMESTAMP,$5,$6) RETURNING *',
+                        [
+                            String(claims.name || email.split('@')[0]).slice(0,100),
+                            email,
+                            hash,
+                            claims.picture || null,
+                            kvkk_surum,
+                            claims.uid
+                        ]
+                    )
+                ).rows[0];
             }
         }
 
-        const token = jwt.sign({ id: kullanici.id, email: kullanici.email }, process.env.JWT_SECRET, { expiresIn: '7d' });
+        if (!k.eposta_dogrulandi) {
+            throw finalParkla.problem(403,'EPOSTA_DOGRULAMA_GEREKLI','PARKLA e-posta dogrulamasi gerekli.');
+        }
+
+        const token = jwt.sign(
+            {id:k.id,email:k.email},
+            process.env.JWT_SECRET,
+            {expiresIn:'7d'}
+        );
+
+        await c.query('COMMIT');
 
         res.json({
-            mesaj: 'Google ile giriş başarılı!',
+            mesaj:'Google ile giris basarili!',
             token,
-            kullanici: {
-                id: kullanici.id,
-                ad_soyad: kullanici.ad_soyad,
-                email: kullanici.email,
-                telefon: kullanici.telefon,
-                telefon_dogrulandi: Boolean(kullanici.telefon_dogrulandi),
-                telefon_demo_dogrulandi: Boolean(kullanici.telefon_demo_dogrulandi),
-                profil_fotografi_url: kullanici.profil_fotografi_url,
-                toplam_puan: kullanici.toplam_puan,
-                guvenilirlik_puani: kullanici.guvenilirlik_puani,
-                rozet: kullanici.rozet,
-                eposta_dogrulandi: kullanici.eposta_dogrulandi,
-                ehliyet_dogrulandi: kullanici.ehliyet_dogrulandi
+            kullanici:{
+                id:k.id,
+                ad_soyad:k.ad_soyad,
+                email:k.email,
+                telefon:k.telefon,
+                telefon_dogrulandi:Boolean(k.telefon_dogrulandi),
+                telefon_demo_dogrulandi:Boolean(k.telefon_demo_dogrulandi),
+                profil_fotografi_url:k.profil_fotografi_url,
+                toplam_puan:k.toplam_puan,
+                guvenilirlik_puani:k.guvenilirlik_puani,
+                rozet:k.rozet,
+                eposta_dogrulandi:k.eposta_dogrulandi,
+                ehliyet_dogrulandi:k.ehliyet_dogrulandi
             }
         });
-    } catch (err) {
-        hataKaydet('AUTH_OAUTH', err);
-        res.status(401).json({ hata: 'Google giriş doğrulaması başarısız.', detay: err.message });
+
+    } catch (e) {
+        if (c) await c.query('ROLLBACK').catch(()=>{});
+
+        if (e.parkHttpStatus) {
+            return res.status(e.parkHttpStatus).json(e.parkYaniti);
+        }
+
+        if (e.code === '23505') {
+            return res.status(409).json({kod:'HESAP_CAKISMASI',hata:'Hesap kaydi degisti. Tekrar deneyin.'});
+        }
+
+        console.error('GOOGLE_OAUTH',e.code || e.name);
+
+        res.status(503).json({hata:'Google girisi su anda tamamlanamadi.'});
+
+    } finally {
+        if (c) c.release();
     }
 });
 
@@ -2521,26 +2578,35 @@ app.get('/api/park/:id', finalRoutes.gps(), async (req, res) => {
 });
 
 app.post('/api/park/oyla', tokenDogrula, finalRoutes.gps(true), async (req, res) => {
+    let client;
+    let transaction = false;
     try {
-        const { park_id, oy_tipi } = req.body;
+        const { oy_tipi } = req.body;
+        const park_id = String(req.body.park_id ?? '');
         const kullaniciId = req.kullanici.id;
 
-        if (!park_id || !['artik_dolu', 'hala_bos'].includes(oy_tipi)) {
+        if (!/^[1-9][0-9]{0,9}$/.test(park_id) || !['artik_dolu', 'hala_bos'].includes(oy_tipi)) {
             return res.status(400).json({ hata: 'Geçerli park_id ve oy_tipi (hala_bos / artik_dolu) gönderin.' });
         }
 
-        const parkKontrol = await pool.query(
+        await dbHazirBekle();
+        client = await pool.connect();
+        await client.query('BEGIN');
+        transaction = true;
+        const PARKLA_OY_TX_V1 = 7130615;
+        await client.query('SELECT pg_advisory_xact_lock($1::bigint)', [PARKLA_OY_TX_V1]);
+        const parkKontrol = await client.query(
             `SELECT p.id, p.bildiren_kullanici_id, p.guncel_guven_skoru, p.olusturulma_tarihi, p.guncellenme_tarihi, p.durum,
                     p.enlem, p.boylam, COALESCE(k.guvenilirlik_puani, 50) AS bildiren_itibar
              FROM park_noktalari p
              JOIN kullanicilar k ON k.id = p.bildiren_kullanici_id
-             WHERE p.id = $1`,
+             WHERE p.id = $1 FOR UPDATE OF p`,
             [park_id]
         );
         if (parkKontrol.rows.length === 0) return res.status(404).json({ hata: 'Park noktası bulunamadı.' });
 
         const park = parkKontrol.rows[0];
-        await finalParkla.inside(pool,{lat:Number(park.enlem),lng:Number(park.boylam)});
+        await finalParkla.inside(client,{lat:Number(park.enlem),lng:Number(park.boylam)});
         if (finalParkla.meters(req.parklaGPS,{lat:Number(park.enlem),lng:Number(park.boylam)})>100) return res.status(403).json({hata:'Oy vermek için park noktasına 100 metre yaklaşın.',kod:'PARK_UZAK'});
         if (!parkGuncellikBilgisi(park).is_fresh) {
             return res.status(409).json({ hata: 'Bu park bildiriminin aktif süresi doldu.', kod: 'PARK_SURESI_DOLDU' });
@@ -2549,7 +2615,7 @@ app.post('/api/park/oyla', tokenDogrula, finalRoutes.gps(true), async (req, res)
             return res.status(403).json({ hata: 'Kendi park bildiriminize oy veremezsiniz.' });
         }
 
-        const oncekiOy = await pool.query(
+        const oncekiOy = await client.query(
             'SELECT id FROM dogrulama_oylari WHERE park_id = $1 AND oy_veren_kullanici_id = $2',
             [park_id, kullaniciId]
         );
@@ -2557,12 +2623,12 @@ app.post('/api/park/oyla', tokenDogrula, finalRoutes.gps(true), async (req, res)
             return res.status(409).json({ hata: 'Bu park noktasına zaten oy verdiniz.' });
         }
 
-        await pool.query(
+        await client.query(
             'INSERT INTO dogrulama_oylari (park_id, oy_veren_kullanici_id, oy_tipi) VALUES ($1, $2, $3)',
             [park_id, kullaniciId, oy_tipi]
         );
 
-        const oySayilari = await pool.query(
+        const oySayilari = await client.query(
             `SELECT 
                 COUNT(*) FILTER (WHERE oy_tipi = 'hala_bos')::INT AS bos_oy,
                 COUNT(*) FILTER (WHERE oy_tipi = 'artik_dolu')::INT AS dolu_oy
@@ -2574,16 +2640,16 @@ app.post('/api/park/oyla', tokenDogrula, finalRoutes.gps(true), async (req, res)
         const doluOy = oySayilari.rows[0].dolu_oy;
         const gecenDakika = Math.max(0, Math.round((Date.now() - new Date(park.guncellenme_tarihi || park.olusturulma_tarihi).getTime()) / 60000));
 
-        let guncelGuvenSkoru = Math.min(100, Math.max(0, (park.guncel_guven_skoru || 50) + (oy_tipi === 'hala_bos' ? 5 : -20)));
+        let guncelGuvenSkoru = Math.min(100, Math.max(0, Number(park.guncel_guven_skoru ?? 50) + (oy_tipi === 'hala_bos' ? 5 : -20)));
 
         try {
-            const aiGuvenYanit = await aiJsonGonder('/calculate-spot-confidence', {
+            const { data: aiGuvenYanit } = await axios.post(AI_BASE_URL + '/calculate-spot-confidence', {
                 initial_ai_confidence: Math.max(0, Math.min(1, (park.guncel_guven_skoru || 70) / 100)),
                 elapsed_minutes: gecenDakika,
                 still_empty_votes: bosOy,
                 now_occupied_votes: doluOy,
                 reporter_trust_score: Math.max(0, Math.min(1, park.bildiren_itibar / 100))
-            });
+            }, { timeout: 4000 });
 
             const hamSkor = aiGuvenYanit?.confidence ?? aiGuvenYanit?.spot_confidence ?? aiGuvenYanit?.score;
             if (typeof hamSkor === 'number') {
@@ -2594,24 +2660,31 @@ app.post('/api/park/oyla', tokenDogrula, finalRoutes.gps(true), async (req, res)
             hataKaydet('AI_SPOT_CONFIDENCE_FALLBACK', aiErr, { parkId: park_id });
         }
 
+        if (!parkGuncellikBilgisi(park).is_fresh) throw finalParkla.problem(409,'PARK_SURESI_DOLDU','Park bildiriminin suresi doldu.');
         if (oy_tipi === 'artik_dolu') {
-            await pool.query(
+            await client.query(
                 "UPDATE park_noktalari SET durum = 'dolu', guncel_guven_skoru = $1 WHERE id = $2 AND durum IN ('bos','dolu')",
                 [guncelGuvenSkoru, park_id]
             );
         } else {
-            await pool.query(
+            await client.query(
                 "UPDATE park_noktalari SET guncel_guven_skoru = $1 WHERE id = $2 AND durum IN ('bos','dolu')",
                 [guncelGuvenSkoru, park_id]
             );
-            await kullaniciItibariGuncelle(park.bildiren_kullanici_id);
+
         }
 
         const odulSonuc = await islemOdulVeGorevIsle(
             kullaniciId,
             [{ puan: 5, aciklama: 'Park durumu oylaması', tekilAnahtar: `PARK_OY_${park_id}_${kullaniciId}` }],
-            ['park_oyla']
+            ['park_oyla'], null, client
         );
+        if (!parkGuncellikBilgisi(park).is_fresh) throw finalParkla.problem(409,'PARK_SURESI_DOLDU','Park bildiriminin suresi doldu.');
+        await client.query('COMMIT');
+        transaction = false;
+        const v = odulSonuc.bildirimVerisi;
+        if (v) kazanimBildirimiGonder(kullaniciId,v.temelXp,v.gorevSonuc,v.rozetSonuc,v.gorevOlaylari);
+        if (oy_tipi === 'hala_bos') void kullaniciItibariGuncelle(park.bildiren_kullanici_id);
 
         if (odulSonuc.eklendi) {
             void kullaniciyaBildirimGonder(
@@ -2632,7 +2705,7 @@ app.post('/api/park/oyla', tokenDogrula, finalRoutes.gps(true), async (req, res)
         }
 
         res.json({
-            mesaj: `Oyunuz kaydedildi ve +5 XP${bonusMesajiOlustur(odulSonuc)} kazandınız!`,
+            mesaj: `Oyunuz kaydedildi ve +${odulSonuc.temel_xp} XP${bonusMesajiOlustur(odulSonuc)} kazandınız!`,
             kazanilan_xp: odulSonuc.toplam_kazanilan_xp,
             temel_xp: odulSonuc.temel_xp,
             gorev_bonus_xp: odulSonuc.gorev_bonus_xp,
@@ -2644,9 +2717,13 @@ app.post('/api/park/oyla', tokenDogrula, finalRoutes.gps(true), async (req, res)
             guncel_guven_skoru: guncelGuvenSkoru
         });
     } catch (err) {
+        if (transaction) { await client.query('ROLLBACK').catch(() => {}); transaction = false; }
         if (err.parkHttpStatus) return res.status(err.parkHttpStatus).json(err.parkYaniti);
         hataKaydet('PARK_OYLA', err, { kullaniciId: req.kullanici.id });
         res.status(400).json({ hata: 'Oy kaydedilemedi.', detay: err.message });
+    } finally {
+        if (transaction) await client.query('ROLLBACK').catch(() => {});
+        if (client) client.release();
     }
 });
 
@@ -2707,10 +2784,71 @@ app.post('/api/fotograf-yukle', tokenDogrula, upload.single('fotograf'), async (
     }
 });
 
+
+const PARKLA_ISPARK_ARAC_V1 = {
+    '2216': 'https://ispark.istanbul/park/7050CDC7-D5E8-42B4-A1E9-4CA4B441FF6E',
+    '1189': 'https://ispark.istanbul/park/31BBC9AC-7CBB-4447-8D4B-F53DA7522995',
+    '2448': 'https://ispark.istanbul/park/489CC7A9-4855-4088-A2CF-C41C3CD24B2B'
+};
+
+
+const PARKLA_ISPARK_MOTO_V1 = {
+    '1568': '2D37EA9B-D3D9-477B-AD07-BFD491684C56',
+    '175': '4A8BAC60-D89F-4CDB-9FB1-B5F3569EB48A',
+    '1871': 'DF5F50FF-0336-4242-83DC-ACE94D9DD619',
+    '1521': 'FCAB012B-825C-46E8-AF69-1166FFED0548',
+    '856': '6328E9EA-1A76-4461-A1DC-854CFB197145',
+    '1857': '0EA7D111-707D-4138-83CC-FAC20C969404',
+    '2147': '07F3B38C-BB91-46B3-92F0-3B2A059E2390',
+    '1289': '542FC350-9D2D-4FAC-80B1-B439B2FE7FCB',
+    '1362': '24C9DB0E-3FFD-4B02-BCBF-9158C0F9E05E',
+    '1364': 'E73EC0E4-B7A3-446C-A984-EA730CF4A475',
+    '2441': '16E250D6-1EDF-46B3-A980-81464292DE3F'
+};
+
+function isparkAracFiltresi(req) {
+    const raw = req.query.vehicle_type ?? req.query.arac_tipi ?? req.query.arac_turu;
+
+    if (raw === undefined || raw === '') return null;
+    if (typeof raw !== 'string') return false;
+
+    const t = raw.trim().toLowerCase().replace(/\u0307/g, '');
+
+    if (['all','tum','tüm','car','otomobil'].includes(t)) return null;
+
+    if (['motorcycle','motorbike','motor','moto','motosiklet','scooter','motorcycle_scooter'].includes(t)) {
+        return Object.keys(PARKLA_ISPARK_MOTO_V1);
+    }
+
+    if (['truck','kamyon','commercial','ticari','ticari_arac','ticari_araç','ticari araç','van','pickup','kamyonet','minibus','minibüs','tir','tır','heavy_truck'].includes(t)) {
+        return Object.keys(PARKLA_ISPARK_ARAC_V1);
+    }
+
+    return false;
+}
+
+function isparkAracBilgisi(row) {
+    const id = String(row.ispark_id);
+    const heavy = PARKLA_ISPARK_ARAC_V1[id];
+    const moto = PARKLA_ISPARK_MOTO_V1[id];
+
+    return {
+        ...row,
+        verified_vehicle_types: [
+            ...(heavy ? ['truck','commercial','van','minibus','tir'] : []),
+            ...(moto ? ['motorcycle'] : [])
+        ],
+        vehicle_type_source: heavy || (moto ? 'https://ispark.istanbul/park/' + moto : null),
+        vehicle_specific_availability: false
+    };
+}
+
 app.get('/api/otoparklar/ispark', finalRoutes.gps(), async (req, res) => {
     try {
+        const ids = isparkAracFiltresi(req);
+        if (ids === false) return res.status(400).json({hata:'Gecersiz arac tipi.'});
         const response = await axios.get('https://api.ibb.gov.tr/ispark/Park', { timeout: 10000 });
-        const otoparklar = response.data.slice(0, 30).map(park => ({
+        const otoparklar = response.data.filter(park => !ids || ids.includes(String(park.parkID))).slice(0, 30).map(park => ({
             ispark_id: park.parkID,
             otopark_adi: park.parkName,
             enlem: parseFloat(park.lat),
@@ -2719,7 +2857,7 @@ app.get('/api/otoparklar/ispark', finalRoutes.gps(), async (req, res) => {
             bos_kapasite: park.emptyCapacity,
             ilce: park.district
         }));
-        res.json(otoparklar);
+        res.json(otoparklar.map(isparkAracBilgisi));
     } catch (err) {
         hataKaydet('ISPARK_LISTE', err);
         res.status(500).json({ hata: 'İSPARK verileri alınamadı.', detay: err.message });
@@ -2790,6 +2928,8 @@ app.delete('/api/favoriler/:otopark_id', tokenDogrula, async (req, res) => {
 
 app.get('/api/otoparklar/yakin', finalRoutes.gps(), async (req, res) => {
     try {
+        const ids = isparkAracFiltresi(req);
+        if (ids === false) return res.status(400).json({hata:'Gecersiz arac tipi.'});
         const { lat, lng, mesafe = 5000 } = req.query;
         const {lat:enlem,lng:boylam} = req.parklaGPS;
         if (!koordinatGecerliMi(enlem, boylam)) {
@@ -2804,12 +2944,13 @@ app.get('/api/otoparklar/yakin', finalRoutes.gps(), async (req, res) => {
                    ROUND(ST_Distance(konum::geography, ST_SetSRID(ST_MakePoint($1, $2), 4326)::geography)) AS mesafe_metre
             FROM otoparklar
             WHERE EXISTS (SELECT 1 FROM parkla_il_siniri b WHERE ST_Covers(b.geom,otoparklar.konum::geometry))
+              AND ($4::text[] IS NULL OR ispark_id::text = ANY($4::text[]))
               AND ST_DWithin(konum::geography, ST_SetSRID(ST_MakePoint($1, $2), 4326)::geography, $3)
             ORDER BY mesafe_metre ASC
             LIMIT 20;
-        `, [boylam, enlem, parseInt(mesafe, 10) || 5000]);
+        `, [boylam, enlem, parseInt(mesafe, 10) || 5000, ids]);
 
-        res.json(rows);
+        res.json(rows.map(isparkAracBilgisi));
     } catch (err) {
         hataKaydet('OTOPARK_YAKIN', err);
         res.status(500).json({ hata: 'Yakındaki otoparklar alınamadı.', detay: err.message });
